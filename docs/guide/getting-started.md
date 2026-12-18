@@ -63,8 +63,10 @@ Click **Start CONDUCTOR**.
 ## The app
 
 - **Header:** *Upload Network*, *Upload Data* and *Info* (native dialogs for loading networks, measurements, forecasts, or advanced admittance tables).
-- **Sidebar:** the **operating point** (which moment of the data the studies
-  use; see [Data and the operating point](data-and-operating-point.md)), your
+- **Sidebar:** **New conversation** and your saved **Conversations** (persisted
+  on disk per network, with automatic agent-suggested titles, rename and delete),
+  the **operating point** (which moment of the data the studies use; see
+  [Data and the operating point](data-and-operating-point.md)), your
   **proposals**, **settings** (scenario, model, answer checks, advisor),
   **example queries** and *Export session report*.
 - **Tabs:**

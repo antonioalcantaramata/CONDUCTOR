@@ -39,16 +39,33 @@ shipped. Uploaded data are saved in `data_files/`, also only on your machine.
 
 ## Conversations
 
-- **New conversation** (sidebar) clears the chat and the advisor's discussions;
-  the loaded network, data, proposals and settings stay.
-- Changing the model during a conversation keeps the conversation.
-- Renaming elements keeps the conversation; CONDUCTOR uses the new names from
-  then on.
+CONDUCTOR keeps multiple conversations persisted locally on disk
+(`llm_agent/conversations/`, gitignored), grouped by the active network so
+threads from one grid are never mixed with another:
+
+- **New conversation** (sidebar) saves the current thread (if non-empty) and
+  starts a fresh chat; the loaded network, data, proposals and settings stay.
+- **Switching conversations** (sidebar, under **Conversations**) restores the
+  full interactive thread — messages, Plotly charts, evidence cards and advisor
+  discussions — at any time, including after restarting the app.
+- **Agent-suggested titles:** after the first turn, CONDUCTOR sets an instant
+  working title and asks the active model in the background (without blocking
+  the answer) for a concise 3–6 word title. Hover any conversation in the
+  sidebar to **rename** it in place (pencil icon — a user-chosen title is never
+  overwritten) or **delete** it (trash icon).
+- **Shared grid state:** proposals and settings belong to the network rather
+  than an individual thread. If you change a setting in one conversation and
+  reopen another, earlier answers automatically display a *Computed under other
+  settings* note with a **Rerun** button.
+- Changing the model or renaming elements during a conversation keeps the
+  conversation.
 
 ## Session context: continuing another day
 
-A conversation ends when the app closes; what a network keeps (above) does not
-include what was asked, found and decided. A **session context** does.
+While individual conversations are persisted in full on your machine, a
+**session context** distils a session into a portable, compact Markdown summary
+you can inject as background into a brand-new conversation or share with a
+colleague.
 
 **Save** — in the sidebar, **Session context → Save** writes one Markdown file:
 

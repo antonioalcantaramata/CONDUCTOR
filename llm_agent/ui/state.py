@@ -13,6 +13,7 @@ import httpx
 import streamlit as st
 
 from agent import config as _cfg
+from agent import conversations as _conversations
 from agent import loop as _loop_module
 from agent import recommender as _recommender
 from agent import session_context as _sc
@@ -229,8 +230,101 @@ def _dedupe_tool_results(results):
     return kept
 
 
-def _reset_conversation_state() -> None:
+def _sync_conversation_title() -> None:
+    """Apply an asynchronously generated agent title to session state once ready."""
+    cid = st.session_state.get("ui_conversation_id")
+    if not cid:
+        return
+    ready = _conversations.pop_generated_title(cid)
+    if ready and st.session_state.get("_conversation_title_source", "fallback") != "user":
+        st.session_state._conversation_title = ready
+        st.session_state._conversation_title_source = "agent"
+
+
+def _persist_current_conversation(*, trigger_auto_title: bool = False, touch: bool = True) -> None:
+    """Save the active non-empty conversation to disk and optionally request an agent title."""
+    msgs = st.session_state.get("messages") or []
+    cid = st.session_state.get("ui_conversation_id")
+    if not msgs or not cid:
+        return
+    _sync_conversation_title()
+    fp = st.session_state.get("_network_fingerprint") or _current_fingerprint() or ""
+    scn = (_fetch_scenarios() or {}).get("current") or ""
+    meta = _conversations.save_conversation(
+        cid,
+        messages=msgs,
+        history=st.session_state.get("history") or [],
+        discussions=st.session_state.get("discussions") or [],
+        title=st.session_state.get("_conversation_title"),
+        title_source=st.session_state.get("_conversation_title_source"),
+        network_fingerprint=fp,
+        scenario=scn,
+        system_ts=st.session_state.get("system_ts"),
+        created_at=st.session_state.get("_conversation_created_at"),
+        touch=touch,
+    )
+    if meta:
+        st.session_state._conversation_title = meta["title"]
+        st.session_state._conversation_title_source = meta["title_source"]
+        st.session_state._conversation_created_at = meta["created_at"]
+    if trigger_auto_title and st.session_state.get("_conversation_title_source", "fallback") == "fallback":
+        first_user = next((m.get("text", "") for m in msgs if m.get("role") == "user"), "")
+        first_asst = next((m.get("text", "") for m in msgs if m.get("role") == "assistant"), "")
+        if first_user:
+            _conversations.start_async_title_suggestion(cid, first_user, first_asst)
+
+
+def _switch_conversation(conv_id: str) -> None:
+    """Save the current chat (without reordering it) and restore `conv_id` from disk."""
+    if not conv_id or conv_id == st.session_state.get("ui_conversation_id"):
+        return
+    if st.session_state.get("messages"):
+        _persist_current_conversation(touch=False)
+    loaded = _conversations.load_conversation(conv_id)
+    if loaded is None:
+        return
+    st.session_state.ui_conversation_id = loaded["id"]
+    st.session_state.messages = loaded.get("messages") or []
+    st.session_state.history = loaded.get("history") or []
+    st.session_state.discussions = loaded.get("discussions") or []
+    st.session_state._conversation_title = loaded.get("title") or "New conversation"
+    st.session_state._conversation_title_source = loaded.get("title_source") or "fallback"
+    st.session_state._conversation_created_at = loaded.get("created_at") or ""
+    if loaded.get("system_ts"):
+        st.session_state.system_ts = loaded["system_ts"]
+    else:
+        st.session_state.pop("system_ts", None)
+    st.session_state._box_value = ""
+    st.session_state._box_n = st.session_state.get("_box_n", 0) + 1
+    st.session_state.pop("_box_pending", None)
+    st.session_state.pop("_suggestion_used", None)
+    st.session_state.pop("_advisor_request", None)
+    st.session_state.pop("_suggestion_request", None)
+    st.session_state.pop("_conv_editing_id", None)
+    _tools_module._last_tool_results.clear()
+
+
+def _rename_conversation(conv_id: str, new_title: str) -> None:
+    """Persist a user-chosen title for `conv_id`."""
+    meta = _conversations.rename_conversation(conv_id, new_title)
+    if meta and conv_id == st.session_state.get("ui_conversation_id"):
+        st.session_state._conversation_title = meta["title"]
+        st.session_state._conversation_title_source = "user"
+    st.session_state.pop("_conv_editing_id", None)
+
+
+def _delete_conversation(conv_id: str) -> None:
+    """Delete `conv_id` from disk; if it is open, start a fresh empty chat."""
+    _conversations.delete_conversation(conv_id)
+    st.session_state.pop("_conv_editing_id", None)
+    if conv_id == st.session_state.get("ui_conversation_id"):
+        _reset_conversation_state(save_current=False)
+
+
+def _reset_conversation_state(*, save_current: bool = True) -> None:
     """Clear chat memory so the next prompt starts a fresh LLM conversation."""
+    if save_current and st.session_state.get("messages"):
+        _persist_current_conversation(touch=False)
     st.session_state.history = []
     st.session_state.messages = []
     st.session_state._box_value = ""
@@ -240,6 +334,10 @@ def _reset_conversation_state() -> None:
     st.session_state.pop("discussions", None)
     st.session_state.pop("_advisor_request", None)
     st.session_state.pop("system_ts", None)
+    st.session_state.pop("_conversation_title", None)
+    st.session_state.pop("_conversation_title_source", None)
+    st.session_state.pop("_conversation_created_at", None)
+    st.session_state.pop("_conv_editing_id", None)
     st.session_state.ui_conversation_id = uuid.uuid4().hex[:12]
     _tools_module._last_tool_results.clear()
 

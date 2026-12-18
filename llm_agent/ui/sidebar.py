@@ -9,6 +9,7 @@ import re
 import streamlit as st
 
 import launch_ui as _lui
+from agent import conversations as _conversations
 from agent import investigation_record as _investigation_record
 from agent import timeline as _tl
 from agent import update_check as _update_check
@@ -21,6 +22,8 @@ from .onboarding import (
 )
 from .state import (
     _collect_uploaded_cleanup_groups,
+    _current_fingerprint,
+    _delete_conversation,
     _delete_uploaded_artifacts,
     _env_reflection,
     _fetch_scenarios,
@@ -29,9 +32,13 @@ from .state import (
     _list_proposals,
     _path_within,
     _proposal_action,
+    _rename_conversation,
     _reset_active_backend_profile,
     _reset_conversation_state,
     _set_load_pf,
+    _switch_conversation,
+    _sync_conversation_title,
+    _ui_busy,
     _update_status,
 )
 from .theme import _PROVIDER_LABELS, _REPO_ROOT, _active_model_label
@@ -301,6 +308,137 @@ def _render_load_pf(assumptions: dict) -> None:
 
 
 
+_VISIBLE_CONVERSATIONS = 6
+
+
+def _short_conv_title(title: str, limit: int = 24) -> str:
+    clean = " ".join((title or "New conversation").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
+
+
+def _render_conversation_row(row: dict, active_id: str, busy: bool) -> None:
+    cid = row["id"]
+    is_active = cid == active_id
+    is_editing = st.session_state.get("_conv_editing_id") == cid
+    title = row.get("title") or "New conversation"
+    if is_editing:
+        with st.container(key=f"conv_row_editing_{cid}"):
+            c_in, c_save, c_cancel = st.columns(
+                [0.74, 0.13, 0.13], vertical_alignment="center", gap="small"
+            )
+            new_name = c_in.text_input(
+                "Title",
+                value=title,
+                label_visibility="collapsed",
+                key=f"conv_rename_in_{cid}",
+                max_chars=60,
+                placeholder="Conversation title",
+            )
+            if c_save.button(
+                "",
+                icon=":material/check:",
+                key=f"conv_save_{cid}",
+                type="tertiary",
+                disabled=busy or not new_name.strip() or new_name.strip() == title,
+                help="Save",
+            ):
+                _rename_conversation(cid, new_name)
+                st.rerun()
+            if c_cancel.button(
+                "",
+                icon=":material/close:",
+                key=f"conv_cancel_{cid}",
+                type="tertiary",
+                disabled=busy,
+                help="Cancel",
+            ):
+                st.session_state.pop("_conv_editing_id", None)
+                st.rerun()
+        return
+
+    label = _short_conv_title(title, 24)
+    turns = row.get("turns") or 0
+    updated = (row.get("updated_at") or "")[:16].replace("T", " ")
+    tip = f"{title} · {turns} turn{'s' if turns != 1 else ''}" + (f" · {updated} UTC" if updated else "")
+    row_key = f"conv_row_active_{cid}" if is_active else f"conv_row_{cid}"
+    btn_key = f"conv_open_active_{cid}" if is_active else f"conv_open_{cid}"
+    with st.container(key=row_key):
+        c_open, c_ren, c_del = st.columns(
+            [0.74, 0.13, 0.13], vertical_alignment="center", gap="small"
+        )
+        if c_open.button(
+            label,
+            key=btn_key,
+            type="tertiary",
+            width="stretch",
+            disabled=busy,
+            help=tip,
+        ):
+            if not is_active:
+                _switch_conversation(cid)
+                st.rerun()
+        if c_ren.button(
+            "",
+            icon=":material/edit:",
+            key=f"conv_ren_{cid}",
+            type="tertiary",
+            disabled=busy,
+            help="Rename",
+        ):
+            st.session_state._conv_editing_id = cid
+            st.rerun()
+        if c_del.button(
+            "",
+            icon=":material/delete_outline:",
+            key=f"conv_del_{cid}",
+            type="tertiary",
+            disabled=busy,
+            help="Delete",
+        ):
+            _delete_conversation(cid)
+            st.rerun()
+
+
+@st.fragment(run_every=1.0)
+def _poll_pending_title(conv_id: str) -> None:
+    """Refresh once as soon as the background agent title suggestion finishes."""
+    if not _conversations.is_title_pending(conv_id):
+        _sync_conversation_title()
+        st.rerun(scope="app")
+
+
+def _render_conversations() -> None:
+    """ChatGPT-style list of saved conversations for the active network."""
+    _sync_conversation_title()
+    active_id = st.session_state.get("ui_conversation_id") or ""
+    if active_id and _conversations.is_title_pending(active_id):
+        _poll_pending_title(active_id)
+    fp = st.session_state.get("_network_fingerprint") or _current_fingerprint() or ""
+    rows = _conversations.list_conversations(network_fingerprint=fp or None)
+    all_rows = _conversations.list_conversations(network_fingerprint=None) if fp else rows
+    other_count = max(0, len(all_rows) - len(rows))
+    if not rows and not other_count:
+        return
+
+    busy = _ui_busy()
+    st.markdown("<div class='conductor-sidebar-label'>Conversations</div>", unsafe_allow_html=True)
+    with st.container(key="conversations_list"):
+        for row in rows[:_VISIBLE_CONVERSATIONS]:
+            _render_conversation_row(row, active_id, busy)
+        if len(rows) > _VISIBLE_CONVERSATIONS:
+            extra = rows[_VISIBLE_CONVERSATIONS:]
+            with st.expander(f"More conversations ({len(extra)})", icon=":material/history:"):
+                for row in extra:
+                    _render_conversation_row(row, active_id, busy)
+        if other_count:
+            st.caption(
+                f"{other_count} conversation{'s' if other_count != 1 else ''} saved on other "
+                "networks (switch Scenario to open)."
+            )
+
+
 def render_sidebar():
     """Render the left sidebar and return `(export_slot, context_slot)`."""
     with st.sidebar:
@@ -311,9 +449,10 @@ def render_sidebar():
         # pushed the controls an operator uses — the clock first — below the fold.
         # The most used action first.
         if st.button("New conversation", icon=":material/add_comment:", width="stretch",
-                     type="secondary", key="new_conversation"):
+                     type="secondary", key="new_conversation", disabled=_ui_busy()):
             _reset_conversation_state()
             st.rerun()
+        _render_conversations()
         # Filled once everything it uses is defined (below the conversation).
         _export_slot = st.container()
         # Filled once everything it uses is defined (below the conversation).

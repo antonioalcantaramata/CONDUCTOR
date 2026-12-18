@@ -29,6 +29,7 @@ from .state import (
     _fetch_assumptions,
     _fetch_scenarios,
     _list_proposals,
+    _persist_current_conversation,
     _rerun_answer,
     _safe_attention,
     _settings_now,
@@ -632,7 +633,8 @@ def _evidence_of(msg: dict):
     record = msg.get("record")
     if msg.get("role") != "assistant" or not isinstance(record, dict):
         return None, None
-    if "evidence" not in msg:
+    cached = msg.get("evidence")
+    if "evidence" not in msg or (cached is not None and not hasattr(cached, "figures")):
         try:
             msg["evidence"] = _evidence.build(record)
         except Exception:  # noqa: BLE001 — no card is better than a broken answer
@@ -885,6 +887,7 @@ def _drain_pending_reading_check(msg: dict) -> bool:
             msg["trace"] = _trace.build(record)
             msg.pop("evidence", None)
             msg["attention"] = _safe_attention(record)
+        _persist_current_conversation()
     except Exception:  # noqa: BLE001
         logging.getLogger(__name__).warning("Could not fold async reading check.", exc_info=True)
     return False

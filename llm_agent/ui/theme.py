@@ -179,6 +179,130 @@ def inject_css() -> None:
         [class*="st-key-eq_"] button > div,
         [class*="st-key-eq_"] button > div > span { align-items: flex-start; }
         [class*="st-key-eq_"] button [data-testid="stIconMaterial"] { color: var(--cd-brand); margin-top: 0.1rem; }
+        /* Sidebar saved-conversations list: minimalistic single-line hover-action rows. */
+        .st-key-conversations_list { gap: 0.1rem; }
+        .st-key-conversations_list [data-testid="stHorizontalBlock"] {
+            gap: 0.08rem !important;
+            align-items: center !important;
+        }
+        .st-key-conversations_list [data-testid="stColumn"] {
+            min-width: 0 !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_row_"] {
+            border-radius: 8px;
+            padding: 0 0.18rem;
+            transition: background 0.12s ease;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_row_"]:hover {
+            background: rgba(29, 111, 232, 0.06);
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_row_active_"],
+        [data-testid="stSidebar"] [class*="st-key-conv_row_active_"]:hover {
+            background: var(--cd-brand-soft) !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_row_editing_"],
+        [data-testid="stSidebar"] [class*="st-key-conv_row_editing_"]:hover {
+            background: transparent !important;
+            padding: 0 !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_open_"] button {
+            display: flex !important;
+            justify-content: flex-start !important;
+            align-items: center !important;
+            width: 100% !important;
+            min-height: 1.9rem !important;
+            padding: 0.2rem 0.35rem !important;
+            border-radius: 6px !important;
+            border: none !important;
+            background: transparent !important;
+            color: var(--cd-ink) !important;
+            text-align: left !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_open_"] button:hover {
+            background: transparent !important;
+            color: var(--cd-brand) !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_open_"] button > div,
+        [data-testid="stSidebar"] [class*="st-key-conv_open_"] button [data-testid="stMarkdownContainer"] {
+            width: 100%;
+            min-width: 0;
+            text-align: left !important;
+            justify-content: flex-start !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_open_"] button p {
+            text-align: left !important;
+            font-size: 0.83rem !important;
+            font-weight: 400;
+            line-height: 1.3 !important;
+            white-space: nowrap !important;
+            overflow: hidden !important;
+            text-overflow: ellipsis !important;
+            margin: 0 !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_open_active_"] button p {
+            font-weight: 600 !important;
+            color: var(--cd-brand) !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_ren_"] button,
+        [data-testid="stSidebar"] [class*="st-key-conv_del_"] button,
+        [data-testid="stSidebar"] [class*="st-key-conv_save_"] button,
+        [data-testid="stSidebar"] [class*="st-key-conv_cancel_"] button {
+            min-height: 1.65rem !important;
+            min-width: 1.55rem !important;
+            padding: 0.08rem !important;
+            border: none !important;
+            border-radius: 6px !important;
+            background: transparent !important;
+            color: var(--cd-muted) !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_ren_"] button [data-testid="stIconMaterial"],
+        [data-testid="stSidebar"] [class*="st-key-conv_del_"] button [data-testid="stIconMaterial"],
+        [data-testid="stSidebar"] [class*="st-key-conv_save_"] button [data-testid="stIconMaterial"],
+        [data-testid="stSidebar"] [class*="st-key-conv_cancel_"] button [data-testid="stIconMaterial"] {
+            font-size: 0.98rem !important;
+        }
+        /* Pencil & trash appear cleanly only on row hover (or keyboard focus). */
+        [data-testid="stSidebar"] [class*="st-key-conv_ren_"] button,
+        [data-testid="stSidebar"] [class*="st-key-conv_del_"] button {
+            opacity: 0;
+            transition: opacity 0.14s ease, color 0.12s ease, background 0.12s ease;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_row_"]:hover [class*="st-key-conv_ren_"] button,
+        [data-testid="stSidebar"] [class*="st-key-conv_row_"]:hover [class*="st-key-conv_del_"] button,
+        [data-testid="stSidebar"] [class*="st-key-conv_row_"]:focus-within [class*="st-key-conv_ren_"] button,
+        [data-testid="stSidebar"] [class*="st-key-conv_row_"]:focus-within [class*="st-key-conv_del_"] button {
+            opacity: 0.72;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_ren_"] button:hover {
+            opacity: 1 !important;
+            color: var(--cd-brand) !important;
+            background: rgba(29, 111, 232, 0.10) !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_del_"] button:hover {
+            opacity: 1 !important;
+            color: #dc2626 !important;
+            background: rgba(220, 38, 38, 0.10) !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_row_editing_"] [data-testid="stTextInputRootElement"] {
+            min-height: 1.9rem !important;
+            border-radius: 7px !important;
+            background: var(--cd-surface) !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_row_editing_"] input {
+            font-size: 0.82rem !important;
+            padding: 0.22rem 0.5rem !important;
+            line-height: 1.25 !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_save_"] button:not(:disabled) {
+            color: var(--cd-brand) !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_save_"] button:not(:disabled):hover {
+            background: var(--cd-brand-soft) !important;
+        }
+        [data-testid="stSidebar"] [class*="st-key-conv_cancel_"] button:hover {
+            color: var(--cd-ink) !important;
+            background: rgba(46, 49, 64, 0.08) !important;
+        }
         /* Answers on white cards; the operator's own messages on a brand tint. */
         [data-testid="stChatMessage"] {
             background: var(--cd-surface);

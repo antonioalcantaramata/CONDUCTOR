@@ -41,6 +41,7 @@ from .state import (
     _fetch_scenarios,
     _fetch_settings,
     _list_proposals,
+    _persist_current_conversation,
     _ui_busy,
     _use_context,
 )
@@ -984,6 +985,7 @@ def run_pending_advisor() -> None:
                     _run_ai_suggestion(*_pending_suggestion)
                 else:
                     _run_advisor(*_pending_advice)
+            _persist_current_conversation()
         st.session_state.pop("_suggestion_request", None)
         st.session_state.pop("_advisor_request", None)
         st.session_state.pop("_attempts_agent", None)

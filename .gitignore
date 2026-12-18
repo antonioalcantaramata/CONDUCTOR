@@ -26,6 +26,7 @@ backend.log
 streamlit.log
 llm_agent/session_logs/*.jsonl
 llm_agent/session_contexts/
+llm_agent/conversations/
 
 # ── Runtime state & user uploads (keep only the bundled default network) ───
 systems/*

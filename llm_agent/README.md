@@ -51,6 +51,7 @@ llm_agent/
 │   ├── renderers/         ← modular Plotly chart builders, keyed by tool name (`RENDERER_MAP`)
 │   │   ├── theme.py, rsa.py, opf.py, timeseries.py, probabilistic.py, investigation.py, network.py
 │   ├── system_prompt.py   ← system instruction, built from live grid constants
+│   ├── conversations.py   ← persistent multi-conversation store (`conversations/`) & async title suggester
 │   ├── recommender.py     ← the advisor: suggestions and side discussions, no tools
 │   ├── timeline.py        ← operating point: measured / forecast / compare (and at what time), or nominal
 │   ├── data_view.py       ← Data tab: the loaded series, forecast against measured

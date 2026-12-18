@@ -42,6 +42,7 @@ from .state import (
     _fetch_assumptions,
     _fetch_settings,
     _invalidate_run_memo,
+    _persist_current_conversation,
     _reflection_mode,
     _reset_if_network_changed,
     _settings_change_record,
@@ -408,6 +409,9 @@ def _finalize_turn(
         "context": _staleness.stamp(charts_this_turn, _fetch_assumptions()),
         "settings_change": _settings_change_record(settings_before, _fetch_settings()),
     })
+    _user_turns = sum(1 for m in st.session_state.messages if m.get("role") == "user")
+    _real_turn = "cancel_event" in _inspect.signature(_loop_module.run_agent_turn).parameters
+    _persist_current_conversation(trigger_auto_title=(_user_turns == 1 and _real_turn))
     _warn_if_grid_identity_unverified()
 
 
