@@ -517,10 +517,11 @@ def render_network_map(network: NetworkMap, positions: dict, *,
     fig.update_layout(
         title=dict(text=title, x=0.01, xanchor="left"),
         hovermode="closest", plot_bgcolor="white", paper_bgcolor="white",
-        margin=dict(l=20, r=20, t=74, b=44), height=720,
-        legend=dict(orientation="v", x=1.0, y=1.0, xanchor="left",
-                    bgcolor="rgba(255,255,255,0.8)", borderwidth=0,
-                    font=dict(size=10)),
+        margin=dict(l=28, r=190, t=72, b=44), height=680,
+        legend=dict(orientation="v", x=1.02, y=1.0, xanchor="left", yanchor="top",
+                    bgcolor="rgba(255,255,255,0)", borderwidth=0,
+                    font=dict(family="Helvetica Neue, Arial, sans-serif", size=11, color="#4B5563"),
+                    itemsizing="constant"),
         xaxis=dict(visible=False, showgrid=False, zeroline=False),
         # Equal aspect: stretching one axis would misrepresent the shape.
         yaxis=dict(visible=False, showgrid=False, zeroline=False,
@@ -530,8 +531,8 @@ def render_network_map(network: NetworkMap, positions: dict, *,
             # is not one.
             text=getattr(network, "what_is_drawn", "schematic connectivity, not geography")
                  + (f" · {dropped} name(s) hidden, hover for them" if dropped else ""),
-            xref="paper", yref="paper", x=0.0, y=-0.045, showarrow=False,
-            font=dict(size=10, color="#888"), xanchor="left")],
+            xref="paper", yref="paper", x=0.01, y=-0.045, showarrow=False,
+            font=dict(size=10.5, color="#7A8294"), xanchor="left")],
     )
     return fig
 
@@ -705,9 +706,11 @@ def render_network_diff(base: NetworkMap, proposal: NetworkMap, positions: dict,
     fig.update_layout(
         title=dict(text=title, x=0.01, xanchor="left"),
         hovermode="closest", plot_bgcolor="white", paper_bgcolor="white",
-        margin=dict(l=20, r=20, t=74, b=44), height=720,
-        legend=dict(orientation="v", x=1.0, y=1.0, xanchor="left",
-                    bgcolor="rgba(255,255,255,0.8)", borderwidth=0, font=dict(size=10)),
+        margin=dict(l=28, r=190, t=72, b=44), height=680,
+        legend=dict(orientation="v", x=1.02, y=1.0, xanchor="left", yanchor="top",
+                    bgcolor="rgba(255,255,255,0)", borderwidth=0,
+                    font=dict(family="Helvetica Neue, Arial, sans-serif", size=11, color="#4B5563"),
+                    itemsizing="constant"),
         xaxis=dict(visible=False, showgrid=False, zeroline=False),
         yaxis=dict(visible=False, showgrid=False, zeroline=False, scaleanchor="x", scaleratio=1),
         annotations=[dict(
@@ -715,8 +718,8 @@ def render_network_diff(base: NetworkMap, proposal: NetworkMap, positions: dict,
                   f"(±{l_span:.1f} pts, width = size) · purple decrease, teal increase · "
                   "dashed = opened · blue = added · dark ring/line = newly violating"
                   + (f" · {dropped} name(s) hidden" if dropped else "")),
-            xref="paper", yref="paper", x=0.0, y=-0.045, showarrow=False,
-            font=dict(size=10, color="#888"), xanchor="left")],
+            xref="paper", yref="paper", x=0.01, y=-0.045, showarrow=False,
+            font=dict(size=10.5, color="#7A8294"), xanchor="left")],
     )
     return fig
 

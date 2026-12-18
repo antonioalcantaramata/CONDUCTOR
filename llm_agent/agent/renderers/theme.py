@@ -62,7 +62,9 @@ _PRICE_SOURCES = {"case": "the case file", "synthetic": "the synthetic rule", "o
 
 pio.templates["conductor"] = go.layout.Template(
     layout={
-        "font": {"family": "Source Sans 3, Source Sans Pro, Inter, system-ui, sans-serif",
+        # Synchronous local sans-serif stack so Plotly measures SVG legend widths accurately
+        # on first paint (async webfonts like Source Sans 3 cause horizontal legend overlaps).
+        "font": {"family": "Helvetica Neue, Arial, sans-serif",
                  "size": 12, "color": _C.INK},
         "title": {"font": {"size": 15, "color": _C.INK}, "x": 0.0, "xanchor": "left",
                   "xref": "paper"},

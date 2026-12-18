@@ -773,18 +773,26 @@ def render_chat_tab() -> None:
         _col_chat, _col_agent = st.columns([0.63, 0.37] if _panel_open else [0.955, 0.045],
                                            gap="large" if _panel_open else "small")
     if not st.session_state.messages:
-        with _col_chat, st.chat_message("assistant", avatar=_AVATARS["assistant"]):
+        with _col_chat, st.container(key="welcome_card"):
             st.markdown(
-                f"Hello! I'm **{_BRAND_NAME}**. I run validated power-system studies on the loaded network — "
-                "security, N-1, probabilistic risk, flexibility, hosting capacity, KPIs — and can test changes "
-                "to the grid as proposals without touching it.\n\n"
-                "- **Ask me** (the box below, **Run**) to run or explain a study — e.g. *Run an N-1 "
-                "screen at 14:45*, *What if we add 30 MW at Bus 9?*\n"
-                "- **Open the advisor** (✨ on the right) to think things through — e.g. *Is this result "
-                "reliable?*, *What should I check before deciding?* It runs nothing itself; studies "
-                "it proposes come to me.\n\n"
-                "Try one of the **Example queries** in the sidebar, or ask me anything about the active power-system model."
+                f"Ask **{_BRAND_NAME}** to run or compare solver-grounded studies — security, N-1, "
+                "risk, flexibility, hosting capacity, or what-if proposals. "
+                "**Open the advisor** (✨ on the right) to think results through."
             )
+            _starters = [
+                ("Is the grid secure at the current timestamp?", ":material/verified_user:"),
+                ("Find the worst-case timestamp in this week's measurements.", ":material/trending_down:"),
+                ("Which single N-1 outage is the most critical right now?", ":material/account_tree:"),
+                ("Find a robust corrective dispatch to clear any violations.", ":material/tune:"),
+            ]
+            with st.container(key="welcome_starters"):
+                c1, c2 = st.columns(2, gap="small")
+                for idx, (prompt_text, prompt_icon) in enumerate(_starters):
+                    col = c1 if idx % 2 == 0 else c2
+                    if col.button(prompt_text, icon=prompt_icon, width="stretch",
+                                  key=f"starter_{idx}", disabled=_ui_busy()):
+                        st.session_state._box_pending = prompt_text
+                        st.rerun()
     for _msg_idx, msg in enumerate(st.session_state.messages):
         with _col_chat, st.chat_message(msg["role"], avatar=_AVATARS.get(msg["role"])):
             _render_deep_badge(msg)

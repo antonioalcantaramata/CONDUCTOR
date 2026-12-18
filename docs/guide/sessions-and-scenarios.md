@@ -67,7 +67,7 @@ While individual conversations are persisted in full on your machine, a
 you can inject as background into a brand-new conversation or share with a
 colleague.
 
-**Save** — in the sidebar, **Session context → Save** writes one Markdown file:
+**Save** — in the sidebar, **Context → Save** writes one Markdown file:
 
 - what was loaded and the settings in force;
 - every question, the studies that ran with their key arguments, and their
@@ -86,7 +86,7 @@ file** gives you a copy to keep or share.
 **Continue** — on the next start, the launch screen asks: *Continue from an
 earlier session on this network?* It lists the contexts saved for the network
 loaded, newest first, and starts **without** one unless you choose. You can
-also load a context file, here or later under **Session context** in the
+also load a context file, here or later under **Context** in the
 sidebar; one written for another network says so.
 
 **What the agents do with it** — both CONDUCTOR and the advisor receive it as
@@ -103,7 +103,7 @@ turns and every decision.
 
 ## The session report
 
-**Export session report** (sidebar) offers two HTML files that open offline in
+**Export** (sidebar) offers two HTML session report files that open offline in
 any browser.
 
 **Raw — the complete record:**

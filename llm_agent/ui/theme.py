@@ -62,10 +62,13 @@ def inject_css() -> None:
     st.markdown(
         """
         <style>
+        /* Hide Streamlit's prototype Deploy button while keeping the menu accessible. */
+        [data-testid="stAppDeployButton"], .stAppDeployButton { display: none !important; }
         .stApp {
-            background:
-                radial-gradient(circle at top left, rgba(42, 114, 232, 0.07), transparent 26%),
-                linear-gradient(180deg, #fbfcfe 0%, #f5f7fb 100%);
+            background: #F8F9FB;
+        }
+        .block-container {
+            padding-top: 2rem !important;
         }
         .conductor-brand {
             display: flex;
@@ -86,29 +89,119 @@ def inject_css() -> None:
         }
         .conductor-brand-title {
             margin: 0;
-            color: #2e3140;
-            font-size: 2.5rem;
-            line-height: 1.0;
+            color: #1F2430;
+            font-size: 2rem;
+            line-height: 1.05;
             font-weight: 800;
-            letter-spacing: 0.01em;
+            letter-spacing: -0.01em;
         }
         .conductor-brand-tagline {
             margin: 0;
-            color: #6e7484;
-            font-size: 1rem;
+            color: #6E7484;
+            font-size: 0.92rem;
             line-height: 1.35;
-            max-width: 960px;
+            max-width: 720px;
         }
         .conductor-brand-support {
-            margin: 0.6rem 0 1.2rem 0;
-            color: #5c6272;
-            font-size: 1rem;
-            line-height: 1.55;
-            max-width: 1040px;
+            display: none;
         }
         .conductor-hero-shell {
-            padding: 0.45rem 0 0.65rem 0;
-            margin-bottom: 0.35rem;
+            padding: 0.1rem 0 0.25rem 0;
+            margin-bottom: 0.1rem;
+        }
+        /* Launch screen: centred editorial shell, crisp white step cards, subtle nested info surfaces. */
+        .st-key-launch_shell {
+            max-width: 1120px;
+            margin: 0 auto;
+        }
+        .st-key-launch_hero {
+            padding-bottom: 0.35rem;
+            margin-bottom: 0.25rem;
+        }
+        .st-key-launch_grid > [data-testid="stHorizontalBlock"] {
+            align-items: stretch !important;
+        }
+        .st-key-launch_grid > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+            background: var(--cd-surface) !important;
+            border: 1px solid var(--cd-border) !important;
+            border-radius: 16px !important;
+            padding: 1.15rem 1.35rem !important;
+            box-shadow: 0 2px 10px rgba(16, 24, 40, 0.04) !important;
+        }
+        .st-key-launch_grid h3 {
+            font-size: 1.04rem !important;
+            font-weight: 700 !important;
+            color: var(--cd-ink) !important;
+            letter-spacing: -0.01em !important;
+            padding-top: 0 !important;
+            margin: 0 0 0.45rem 0 !important;
+        }
+        .st-key-launch_scenario_card {
+            background: #F6F8FC;
+            border-left: 3px solid var(--cd-brand);
+            border-radius: 0 9px 9px 0;
+            padding: 0.6rem 0.85rem;
+            margin: 0.25rem 0 0.4rem;
+        }
+        .st-key-launch_scenario_card [data-testid="stCaptionContainer"],
+        .st-key-launch_scenario_card [data-testid="stCaptionContainer"] p {
+            margin: 0 !important;
+            font-size: 0.84rem !important;
+            line-height: 1.5 !important;
+            color: #3E4556 !important;
+        }
+        .st-key-launch_grid [data-testid="stExpander"] details {
+            border: 1px solid rgba(227, 231, 239, 0.85) !important;
+            border-radius: 10px !important;
+            background: #FAFBFC !important;
+        }
+        .st-key-launch_grid [data-testid="stExpander"] summary {
+            font-size: 0.85rem !important;
+            font-weight: 500 !important;
+            padding: 0.42rem 0.65rem !important;
+        }
+        .st-key-launch_grid [class*="st-key-card_"] {
+            background: #F8F9FB !important;
+            border: 1px solid rgba(227, 231, 239, 0.9) !important;
+            border-radius: 12px !important;
+            padding: 0.85rem 0.95rem 0.9rem !important;
+        }
+        .st-key-launch_grid [class*="st-key-card_"] [data-testid="stMarkdownContainer"] {
+            margin-bottom: 0 !important;
+        }
+        .st-key-launch_grid [class*="st-key-card_"] [data-testid="stExpander"] details {
+            background: var(--cd-surface) !important;
+        }
+        .st-key-launch_grid [data-baseweb="select"] > div {
+            background: #FAFBFC !important;
+            border: 1px solid var(--cd-border) !important;
+            border-radius: 8px !important;
+        }
+        .st-key-launch_cta {
+            margin-top: 0.4rem;
+        }
+        .st-key-launch_cta [data-testid="stBaseButton-primary"] {
+            min-height: 2.75rem !important;
+            border-radius: 10px !important;
+            font-size: 0.94rem !important;
+            font-weight: 600 !important;
+            box-shadow: 0 2px 8px rgba(29, 111, 232, 0.22);
+        }
+        .st-key-launch_cta [data-testid="stExpander"] details {
+            border: 1px solid transparent !important;
+            background: transparent !important;
+        }
+        .st-key-launch_cta [data-testid="stExpander"] details:hover {
+            background: rgba(29, 111, 232, 0.04) !important;
+        }
+        .st-key-launch_cta [data-testid="stExpander"] details[open] {
+            border-color: var(--cd-border) !important;
+            background: var(--cd-surface) !important;
+        }
+        .st-key-launch_cta [data-testid="stExpander"] summary {
+            font-size: 0.84rem !important;
+            font-weight: 500 !important;
+            color: var(--cd-muted) !important;
         }
         .conductor-sidebar-copy {
             color: #5c6272;
@@ -139,11 +232,262 @@ def inject_css() -> None:
             background: var(--cd-surface);
             border-right: 1px solid var(--cd-border);
         }
-        /* Sidebar: no empty band above the first section, tighter dividers. */
-        [data-testid="stSidebarHeader"] { height: 2.25rem; min-height: 2.25rem; padding-bottom: 0; }
+        /* Sidebar: no empty band above the first section, tighter dividers, borderless sleek rows. */
+        [data-testid="stSidebarHeader"] { height: 2.1rem; min-height: 2.1rem; padding-bottom: 0; }
         [data-testid="stSidebarUserContent"] { padding-top: 0; }
-        [data-testid="stSidebar"] hr { margin: 0.5rem 0 0.25rem 0; }
+        [data-testid="stSidebar"] hr { margin: 0.55rem 0 0.3rem 0; border-color: var(--cd-border); }
         [data-testid="stSidebar"] .conductor-sidebar-label:first-of-type { margin-top: 0.2rem; }
+        .conductor-empty-hint {
+            font-size: 0.8rem;
+            color: var(--cd-muted);
+            padding: 0.05rem 0.15rem 0.2rem;
+            line-height: 1.4;
+        }
+        /* Compact Export + Context row under Conversations. */
+        .st-key-sb_session_tools [data-testid="stHorizontalBlock"] {
+            gap: 0.35rem !important;
+        }
+        .st-key-sb_session_tools [data-testid="stPopover"] button {
+            min-height: 2rem !important;
+            padding: 0.2rem 0.5rem !important;
+            border-radius: 8px !important;
+            border: 1px solid var(--cd-border) !important;
+            background: #FAFBFC !important;
+            font-size: 0.8rem !important;
+            font-weight: 500 !important;
+            color: var(--cd-ink) !important;
+        }
+        .st-key-sb_session_tools [data-testid="stPopover"] button:hover:not(:disabled) {
+            border-color: var(--cd-brand) !important;
+            color: var(--cd-brand) !important;
+            background: var(--cd-brand-soft) !important;
+        }
+        .st-key-sb_session_tools [data-testid="stPopover"] button p {
+            font-size: 0.8rem !important;
+            font-weight: 500 !important;
+        }
+        /* Global popover polish: crisp elevation, compact padding, zero negative-margin overlaps. */
+        [data-testid="stPopoverBody"] {
+            border-radius: 12px !important;
+            border: 1px solid var(--cd-border) !important;
+            box-shadow: 0 12px 32px rgba(16, 24, 40, 0.11), 0 2px 6px rgba(16, 24, 40, 0.04) !important;
+            padding: 0.8rem 0.95rem !important;
+            background: var(--cd-surface) !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stVerticalBlock"] {
+            gap: 0.55rem !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stMarkdownContainer"],
+        [data-testid="stPopoverBody"] [data-testid="stCaptionContainer"] {
+            margin: 0 !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stMarkdownContainer"] p,
+        [data-testid="stPopoverBody"] [data-testid="stMarkdownContainer"] li {
+            font-size: 0.82rem !important;
+            line-height: 1.48 !important;
+            color: #3E4556 !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stMarkdownContainer"] p {
+            margin: 0 0 0.25rem 0 !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stMarkdownContainer"] p:last-child,
+        [data-testid="stPopoverBody"] [data-testid="stMarkdownContainer"] ul:last-child {
+            margin-bottom: 0 !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stCaptionContainer"] p {
+            font-size: 0.78rem !important;
+            line-height: 1.45 !important;
+            margin: 0 !important;
+        }
+        [data-testid="stPopoverBody"] hr {
+            margin: 0.35rem 0 !important;
+            border-color: var(--cd-border) !important;
+        }
+        /* Nested expanders inside popovers: lightweight, compact, never bulky double boxes. */
+        [data-testid="stPopoverBody"] [data-testid="stExpander"] details {
+            border: 1px solid rgba(227, 231, 239, 0.85) !important;
+            border-radius: 9px !important;
+            background: #FAFBFC !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stExpander"] summary {
+            padding: 0.34rem 0.55rem !important;
+            font-size: 0.81rem !important;
+            font-weight: 500 !important;
+            color: var(--cd-ink) !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stExpander"] summary p {
+            font-size: 0.81rem !important;
+            font-weight: 500 !important;
+            margin: 0 !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stExpanderDetails"] {
+            padding: 0.45rem 0.55rem 0.5rem !important;
+        }
+        [data-testid="stPopoverBody"] [data-testid="stButton"] button,
+        [data-testid="stPopoverBody"] [data-testid="stDownloadButton"] button {
+            min-height: 2.05rem !important;
+            padding: 0.22rem 0.7rem !important;
+            font-size: 0.82rem !important;
+            border-radius: 8px !important;
+        }
+        /* Sleek, compact file upload dropzones everywhere (popovers, launch card, dialogs). */
+        [data-testid="stFileUploaderDropzone"] {
+            padding: 0.5rem 0.75rem !important;
+            border: 1px dashed #CBD4E1 !important;
+            border-radius: 9px !important;
+            background: var(--cd-surface) !important;
+            min-height: 0 !important;
+            gap: 0.45rem !important;
+        }
+        [data-testid="stFileUploaderDropzone"]:hover {
+            border-color: var(--cd-brand) !important;
+            background: var(--cd-brand-soft) !important;
+        }
+        [data-testid="stFileUploaderDropzone"] button {
+            min-height: 1.85rem !important;
+            padding: 0.15rem 0.65rem !important;
+            font-size: 0.8rem !important;
+            border-radius: 7px !important;
+        }
+        [data-testid="stFileUploaderDropzoneInstructions"] {
+            margin: 0 !important;
+        }
+        [data-testid="stFileUploaderDropzoneInstructions"] span,
+        [data-testid="stFileUploaderDropzoneInstructions"] small {
+            font-size: 0.74rem !important;
+            color: var(--cd-muted) !important;
+            line-height: 1.3 !important;
+        }
+        /* Compact guide popovers (Column guide, How it works). */
+        [class*="st-key-guide_pop_"] {
+            width: 336px;
+            max-width: 84vw;
+            max-height: 360px;
+            overflow-y: auto;
+            padding-right: 0.25rem;
+        }
+        [class*="st-key-sb_pop_"] {
+            width: 296px;
+            max-width: 82vw;
+            gap: 0.4rem !important;
+        }
+        .guide-item {
+            padding: 0.38rem 0;
+            border-bottom: 1px solid rgba(227, 231, 239, 0.75);
+        }
+        .guide-item:last-child { border-bottom: none; padding-bottom: 0.1rem; }
+        .guide-term {
+            font-size: 0.8rem;
+            font-weight: 700;
+            color: var(--cd-ink);
+            margin-bottom: 0.1rem;
+        }
+        .guide-def {
+            font-size: 0.78rem;
+            color: #4A5264;
+            line-height: 1.42;
+        }
+        .guide-effect {
+            font-size: 0.74rem;
+            color: var(--cd-muted);
+            line-height: 1.38;
+            margin-top: 0.12rem;
+        }
+        /* Borderless clean sidebar expanders (Settings, Example queries) with crisp visible chevron. */
+        [data-testid="stSidebar"] [data-testid="stExpander"] details {
+            border: 1px solid transparent !important;
+            border-radius: 9px !important;
+            background: transparent !important;
+            transition: background 0.12s ease, border-color 0.12s ease;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpander"] details:hover {
+            background: rgba(29, 111, 232, 0.045) !important;
+            border-color: rgba(227, 231, 239, 0.85) !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpander"] details[open] {
+            border-color: var(--cd-border) !important;
+            background: #FAFBFC !important;
+            margin-bottom: 0.25rem;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpander"] summary {
+            padding: 0.38rem 0.55rem !important;
+            font-weight: 500 !important;
+            font-size: 0.83rem !important;
+            color: var(--cd-ink) !important;
+            border-bottom: none !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpander"] summary p {
+            font-size: 0.83rem !important;
+            font-weight: 500 !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpander"] summary [data-testid="stIconMaterial"] {
+            color: var(--cd-muted) !important;
+            font-size: 1rem !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stExpander"] summary svg {
+            color: var(--cd-muted) !important;
+            opacity: 0.85 !important;
+            width: 1rem !important;
+            height: 1rem !important;
+        }
+        /* Operating point card: distinct sleek collapsible card — clearly interactive both collapsed & open. */
+        [data-testid="stSidebar"] .st-key-op_card details {
+            border: 1px solid var(--cd-border) !important;
+            border-radius: 12px !important;
+            background: #F6F8FC !important;
+            box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
+            margin: 0.3rem 0 0.2rem !important;
+        }
+        [data-testid="stSidebar"] .st-key-op_card details:hover {
+            border-color: rgba(29, 111, 232, 0.35) !important;
+            background: #F2F6FD !important;
+        }
+        [data-testid="stSidebar"] .st-key-op_card details[open] {
+            background: var(--cd-surface) !important;
+            border-color: var(--cd-border) !important;
+        }
+        [data-testid="stSidebar"] .st-key-op_card summary {
+            padding: 0.48rem 0.7rem !important;
+            background: transparent !important;
+        }
+        [data-testid="stSidebar"] .st-key-op_card details[open] > summary {
+            border-bottom: 1px solid rgba(227, 231, 239, 0.7) !important;
+            background: #FAFBFC !important;
+            border-radius: 11px 11px 0 0 !important;
+        }
+        [data-testid="stSidebar"] .st-key-op_card summary p {
+            font-size: 0.82rem !important;
+            font-weight: 600 !important;
+            color: var(--cd-ink) !important;
+            font-variant-numeric: tabular-nums;
+        }
+        [data-testid="stSidebar"] .st-key-op_card summary [data-testid="stIconMaterial"] {
+            color: var(--cd-brand) !important;
+        }
+        [data-testid="stSidebar"] .st-key-op_card [data-testid="stExpanderDetails"] {
+            padding: 0.65rem 0.75rem 0.65rem !important;
+        }
+        [data-testid="stSidebar"] .st-key-op_card [data-testid="stExpanderDetails"] [data-testid="stVerticalBlock"] {
+            gap: 0.55rem !important;
+        }
+        [data-testid="stSidebar"] .st-key-op_card [data-testid="stMarkdownContainer"],
+        [data-testid="stSidebar"] .st-key-op_card [data-testid="stCaptionContainer"] {
+            margin-bottom: 0 !important;
+        }
+        .op-when { display: flex; justify-content: space-between; align-items: baseline; margin: 0.05rem 0; }
+        .op-date { font-weight: 600; color: var(--cd-muted); font-size: 0.8rem; }
+        .op-time { font-weight: 700; color: var(--cd-ink); font-size: 1.25rem;
+                   font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+        [data-testid="stSidebar"] .st-key-sb_update details {
+            margin-top: 0.35rem;
+            background: var(--cd-brand-soft) !important;
+            border-color: rgba(29, 111, 232, 0.18) !important;
+        }
+        [data-testid="stSidebar"] .st-key-sb_update summary p,
+        [data-testid="stSidebar"] .st-key-sb_update summary [data-testid="stIconMaterial"] {
+            color: var(--cd-brand) !important;
+            font-size: 0.78rem !important;
+        }
         /* Operating point card. */
         .op-when { display: flex; justify-content: space-between; align-items: baseline; }
         .op-date { font-weight: 600; color: var(--cd-ink); font-size: 0.9rem; }
@@ -303,19 +647,97 @@ def inject_css() -> None:
             color: var(--cd-ink) !important;
             background: rgba(46, 49, 64, 0.08) !important;
         }
-        /* Answers on white cards; the operator's own messages on a brand tint. */
+        /* Minimalist chat layout: clean right-aligned compact user pills without red avatar,
+           and airy light-surface assistant replies so charts and evidence lead the eye. */
         [data-testid="stChatMessage"] {
             background: var(--cd-surface);
-            border: 1px solid var(--cd-border);
+            border: 1px solid rgba(227, 231, 239, 0.85);
             border-radius: 14px;
-            padding: 0.9rem 1.1rem;
-            box-shadow: var(--cd-shadow);
-            margin-bottom: 0.75rem;
+            padding: 0.85rem 1.05rem;
+            box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
+            margin-bottom: 0.65rem;
         }
         [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
             background: var(--cd-brand-soft);
-            border-color: #D6E4FF;
+            border: 1px solid rgba(29, 111, 232, 0.16);
             box-shadow: none;
+            width: fit-content;
+            max-width: 78%;
+            margin-left: auto;
+            padding: 0.55rem 0.95rem !important;
+            border-radius: 16px 16px 4px 16px;
+            align-items: center !important;
+            gap: 0 !important;
+        }
+        [data-testid="stChatMessageAvatarUser"] {
+            display: none !important;
+        }
+        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stChatMessageContent"],
+        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stMarkdownContainer"] {
+            padding: 0 !important;
+            margin: 0 !important;
+        }
+        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stVerticalBlock"] {
+            gap: 0 !important;
+        }
+        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stMarkdownContainer"] p {
+            margin: 0 !important;
+            line-height: 1.45 !important;
+            color: var(--cd-ink);
+        }
+        /* Clean starter chips on empty chat state. */
+        .st-key-welcome_card {
+            background: var(--cd-surface);
+            border: 1px solid var(--cd-border);
+            border-radius: 14px;
+            padding: 1.05rem 1.2rem;
+            margin-bottom: 0.75rem;
+        }
+        .st-key-welcome_starters [data-testid="stButton"] button {
+            justify-content: flex-start !important;
+            text-align: left !important;
+            border: 1px solid var(--cd-border) !important;
+            background: #FAFBFC !important;
+            border-radius: 10px !important;
+            padding: 0.45rem 0.7rem !important;
+            min-height: 2.3rem !important;
+            font-weight: 500 !important;
+            color: var(--cd-ink) !important;
+            transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+        }
+        .st-key-welcome_starters [data-testid="stButton"] button:hover {
+            border-color: var(--cd-brand) !important;
+            background: var(--cd-brand-soft) !important;
+            color: var(--cd-brand) !important;
+        }
+        .st-key-welcome_starters [data-testid="stButton"] button p {
+            text-align: left !important;
+            font-size: 0.84rem !important;
+            font-weight: 500 !important;
+            line-height: 1.35 !important;
+        }
+        .st-key-welcome_starters [data-testid="stButton"] button [data-testid="stIconMaterial"] {
+            color: var(--cd-brand) !important;
+            font-size: 1rem !important;
+        }
+        /* Compact borderless evidence expander when an answer has no graded figures/claims. */
+        [class*="st-key-evcompact_"] [data-testid="stExpander"] details {
+            border: none !important;
+            background: transparent !important;
+            box-shadow: none !important;
+        }
+        [class*="st-key-evcompact_"] [data-testid="stExpander"] summary {
+            padding: 0.15rem 0.25rem !important;
+            font-size: 0.78rem !important;
+            font-weight: 500 !important;
+            color: var(--cd-muted) !important;
+        }
+        [class*="st-key-evcompact_"] [data-testid="stExpander"] summary:hover {
+            color: var(--cd-ink) !important;
+        }
+        [class*="st-key-evcompact_"] [data-testid="stExpander"] summary p {
+            font-size: 0.78rem !important;
+            font-weight: 500 !important;
         }
         [data-testid="stChatMessageContent"] p { line-height: 1.6; }
         /* Each chart in its own soft card. */
@@ -353,11 +775,28 @@ def inject_css() -> None:
         }
         [data-testid="stTab"] { font-weight: 600; }
         [data-testid="stAlert"] { border-radius: 10px; }
-        [data-testid="stCaptionContainer"] { color: var(--cd-muted); }
+        [data-testid="stCaptionContainer"] {
+            color: #5A6273 !important;
+            opacity: 1 !important;
+        }
+        [data-testid="stCaptionContainer"] p {
+            color: #5A6273 !important;
+            opacity: 1 !important;
+        }
+        /* Crisp, legible section descriptions under sub-view selectors (CIM layer, Model assumptions, Names). */
+        .conductor-pane-desc {
+            font-size: 0.9rem;
+            line-height: 1.5;
+            color: #3E4556;
+            border-left: 2.5px solid #CBD9F6;
+            padding: 0.12rem 0 0.12rem 0.7rem;
+            margin: 0.15rem 0 0.45rem 0;
+        }
+        .conductor-pane-desc b { color: var(--cd-ink); font-weight: 600; }
         /* Once a conversation has started, the hero shrinks to a single line so
            the answers, not the branding, fill the screen. */
-        .conductor-hero-compact .conductor-brand img { width: 58px !important; }
-        .conductor-hero-compact .conductor-brand-title { font-size: 1.75rem; }
+        .conductor-hero-compact .conductor-brand img { width: 46px !important; }
+        .conductor-hero-compact .conductor-brand-title { font-size: 1.5rem; }
         .conductor-hero-compact .conductor-brand-tagline,
         .conductor-hero-compact .conductor-brand-support { display: none; }
         .conductor-hero-compact { padding: 0; margin-bottom: 0; }
@@ -547,34 +986,396 @@ def inject_css() -> None:
             border: 1px solid rgba(107, 79, 216, 0.16); border-radius: 14px;
             padding: 0.6rem 0.75rem 0.4rem 0.75rem;
         }
-        /* The generator tables: plain text rows, a hairline between them. */
-        [class*="st-key-genrow_"] { border-top: 1px solid var(--cd-border); padding-top: 0.3rem; }
-        .gen-head { font-size: 0.8rem; font-weight: 600; color: var(--cd-muted); }
-        .gen-cell { font-size: 0.92rem; }
+        /* Compact plain-text tables (Names, Generators, Costs, CIM): tight row density,
+           constrained width for 2-column tables, and subtle hover-revealed pencil action. */
+        [class*="st-key-tbl_filter_"] {
+            max-width: 280px;
+            margin-bottom: 0.25rem;
+        }
+        [class*="st-key-tbl_filter_"] [data-testid="stTextInputRootElement"] {
+            min-height: 2rem !important;
+            border-radius: 8px !important;
+            background: var(--cd-surface) !important;
+        }
+        [class*="st-key-tbl_filter_"] input {
+            font-size: 0.82rem !important;
+            padding: 0.22rem 0.55rem !important;
+        }
+        [class*="st-key-gentable_"] {
+            background: var(--cd-surface) !important;
+            padding: 0.45rem 0.75rem !important;
+            gap: 0 !important;
+        }
+        [class*="st-key-gentable_narrow_"] {
+            max-width: 620px;
+        }
+        [class*="st-key-gentable_"] [data-testid="stVerticalBlock"] {
+            gap: 0 !important;
+        }
+        [class*="st-key-gentable_"] [data-testid="stMarkdownContainer"] {
+            margin-bottom: 0 !important;
+        }
+        [class*="st-key-gentable_"] [data-testid="stMarkdownContainer"] p {
+            margin-bottom: 0 !important;
+            line-height: 1.35 !important;
+        }
+        [class*="st-key-genrow_"] {
+            border-top: 1px solid rgba(227, 231, 239, 0.75);
+            padding: 0.14rem 0.25rem !important;
+            border-radius: 5px;
+            transition: background 0.1s ease;
+        }
+        [class*="st-key-genrow_"]:hover { background: rgba(29, 111, 232, 0.04); }
+        .gen-head {
+            display: inline-block;
+            padding: 0.1rem 0.25rem 0.35rem;
+            font-size: 0.74rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--cd-muted);
+        }
+        .gen-cell { font-size: 0.85rem; color: var(--cd-ink); }
         .gen-changed {
-            margin-left: 0.4rem; font-size: 0.7rem; font-weight: 600; color: var(--cd-brand);
-            background: var(--cd-brand-soft); border-radius: 0.6rem; padding: 0.05rem 0.45rem;
+            margin-left: 0.4rem; font-size: 0.68rem; font-weight: 600; color: var(--cd-brand);
+            background: var(--cd-brand-soft); border-radius: 0.6rem; padding: 0.04rem 0.4rem;
         }
-        [class*="st-key-gentable_"] [data-testid="stButton"] button { min-height: 1.6rem; padding: 0 0.4rem; }
-        /* The network description: four facts, each with how it is known. */
+        [class*="st-key-genrow_"] [data-testid="stColumn"]:last-child [data-testid="stElementContainer"] {
+            display: flex;
+            justify-content: flex-end;
+        }
+        [class*="st-key-gentable_"] [data-testid="stButton"] button {
+            min-height: 1.55rem !important;
+            min-width: 1.65rem !important;
+            padding: 0.06rem 0.25rem !important;
+            color: var(--cd-muted) !important;
+            opacity: 0;
+            transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+        }
+        [class*="st-key-gentable_"] [data-testid="stButton"] button [data-testid="stIconMaterial"] {
+            font-size: 0.96rem !important;
+        }
+        [class*="st-key-genrow_"]:hover [data-testid="stButton"] button,
+        [class*="st-key-genrow_"]:focus-within [data-testid="stButton"] button {
+            opacity: 0.75 !important;
+        }
+        [class*="st-key-gentable_"] [data-testid="stButton"] button:hover {
+            opacity: 1 !important;
+            color: var(--cd-brand) !important;
+            background: var(--cd-brand-soft) !important;
+        }
+        /* The network description: equal-height KPI cards with clean overflow handling. */
+        .st-key-sem_headline [data-testid="stHorizontalBlock"] { align-items: stretch !important; }
         .st-key-sem_headline [data-testid="stColumn"] {
-            border: 1px solid var(--cd-border); border-radius: 0.6rem; padding: 0.55rem 0.75rem;
+            border: 1px solid var(--cd-border); border-radius: 0.65rem; padding: 0.6rem 0.8rem;
+            background: var(--cd-surface);
+            display: flex; flex-direction: column; justify-content: flex-start;
         }
-        .sem-label { font-size: 0.75rem; font-weight: 600; color: var(--cd-muted); text-transform: uppercase;
-                     letter-spacing: 0.03em; }
-        .sem-value { font-size: 1.05rem; font-weight: 600; margin: 0.15rem 0; }
-        .sem-how { font-size: 0.78rem; color: var(--cd-muted); line-height: 1.3; }
+        .st-key-sem_headline [data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }
+        .st-key-sem_headline [data-testid="stMarkdownContainer"] p { margin-bottom: 0 !important; }
+        .sem-label { font-size: 0.72rem; font-weight: 600; color: var(--cd-muted); text-transform: uppercase;
+                     letter-spacing: 0.04em; }
+        .sem-value { font-size: 1.05rem; font-weight: 700; color: var(--cd-ink); margin: 0.18rem 0; }
+        .sem-how { font-size: 0.76rem; color: var(--cd-muted); line-height: 1.35; overflow-wrap: anywhere; }
         .st-key-sem_around_cards [data-testid="stColumn"] {
-            border: 1px solid var(--cd-border); border-radius: 0.6rem; padding: 0.6rem 0.8rem;
+            border: 1px solid var(--cd-border); border-radius: 0.65rem; padding: 0.6rem 0.8rem;
+            background: var(--cd-surface);
         }
         .st-key-sem_around_cards p { font-size: 0.88rem; margin-bottom: 0.35rem; }
         .sem-swatch { display: inline-block; width: 0.8rem; height: 0.8rem; border-radius: 0.2rem;
                       margin-right: 0.45rem; vertical-align: -0.1rem; }
-        /* The System tab's assumption chips: small pills, filled when changed. */
-        .st-key-sys_chips button {
-            border-radius: 999px; min-height: 1.9rem; padding: 0.1rem 0.85rem;
+        .st-key-sem_legend_card {
+            background: var(--cd-surface) !important;
+            padding: 0.75rem 0.95rem !important;
         }
-        .st-key-sys_chips button p { font-size: 0.85rem; }
+        .st-key-sem_around_picker {
+            max-width: 440px;
+            margin-bottom: 0.25rem;
+        }
+        .st-key-sem_around_picker [data-baseweb="select"] > div {
+            background: var(--cd-surface) !important;
+            border: 1px solid var(--cd-border) !important;
+            border-radius: 8px !important;
+        }
+        .st-key-sem_top_actions [data-testid="stPopover"] button,
+        .st-key-sem_top_actions_gen [data-testid="stPopover"] button {
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            border-radius: 999px !important;
+            min-height: 2rem !important;
+            padding: 0.2rem 0.75rem !important;
+            font-size: 0.82rem !important;
+            font-weight: 500 !important;
+            line-height: 1 !important;
+            background: var(--cd-surface) !important;
+            border: 1px solid var(--cd-border) !important;
+            color: var(--cd-ink) !important;
+        }
+        .st-key-sem_top_actions [data-testid="stPopover"] button:hover,
+        .st-key-sem_top_actions_gen [data-testid="stPopover"] button:hover {
+            border-color: var(--cd-brand) !important;
+            color: var(--cd-brand) !important;
+            background: var(--cd-brand-soft) !important;
+        }
+        .st-key-sem_top_actions [data-testid="stPopover"] button p,
+        .st-key-sem_top_actions_gen [data-testid="stPopover"] button p {
+            font-size: 0.82rem !important;
+            font-weight: 500 !important;
+            line-height: 1 !important;
+            margin: 0 !important;
+        }
+        /* Keep CIM Export popover compact and proportional instead of wide modal-sized. */
+        .st-key-sem_export_pop {
+            width: 268px;
+            max-width: 82vw;
+            gap: 0.45rem !important;
+        }
+        .st-key-sem_export_pop [data-testid="stCaptionContainer"],
+        .st-key-sem_export_pop [data-testid="stCaptionContainer"] p {
+            margin: 0 !important;
+            font-size: 0.78rem !important;
+        }
+        .st-key-sem_export_pop [data-testid="stButton"] button,
+        .st-key-sem_export_pop [data-testid="stDownloadButton"] button {
+            min-height: 2.1rem !important;
+            font-size: 0.82rem !important;
+            padding: 0.25rem 0.65rem !important;
+            border-radius: 8px !important;
+        }
+        .st-key-sem_export_pop [data-testid="stExpander"] details {
+            border-radius: 8px !important;
+            border-color: var(--cd-border) !important;
+            background: #FAFBFC !important;
+        }
+        .st-key-sem_export_pop [data-testid="stExpander"] summary {
+            padding: 0.32rem 0.55rem !important;
+            font-size: 0.82rem !important;
+            font-weight: 500 !important;
+        }
+        /* System header: tight single-line network summary + compact right-aligned Assumptions popover. */
+        .st-key-sys_header_row [data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }
+        .st-key-sys_header_row [data-testid="stMarkdownContainer"] p { margin-bottom: 0 !important; line-height: 1.4 !important; }
+        .st-key-sys_title_line { gap: 0.45rem !important; flex-wrap: wrap !important; }
+        .st-key-sys_title_line [data-testid="stCaptionContainer"] {
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+        .st-key-sys_title_line [data-testid="stCaptionContainer"] p {
+            margin: 0 !important;
+            font-size: 0.88rem !important;
+            line-height: 1.4 !important;
+            color: var(--cd-muted) !important;
+        }
+        .st-key-sys_title_line [data-testid="stCaptionContainer"] p::before {
+            content: "· ";
+            margin-right: 0.1rem;
+        }
+        .st-key-sys_assump_pop [data-testid="stPopover"] button,
+        .st-key-sys_assump_pop_active [data-testid="stPopover"] button {
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            border-radius: 999px !important;
+            min-height: 2rem !important;
+            padding: 0.2rem 0.75rem !important;
+            font-size: 0.82rem !important;
+            font-weight: 500 !important;
+            line-height: 1 !important;
+        }
+        .st-key-sys_assump_pop [data-testid="stPopover"] button > div,
+        .st-key-sys_assump_pop_active [data-testid="stPopover"] button > div,
+        .st-key-sys_assump_pop [data-testid="stPopover"] button [data-testid="stMarkdownContainer"],
+        .st-key-sys_assump_pop_active [data-testid="stPopover"] button [data-testid="stMarkdownContainer"] {
+            display: inline-flex !important;
+            align-items: center !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            line-height: 1 !important;
+        }
+        .st-key-sys_assump_pop [data-testid="stPopover"] button {
+            background: var(--cd-surface) !important;
+            border: 1px solid var(--cd-border) !important;
+            color: var(--cd-ink) !important;
+        }
+        .st-key-sys_assump_pop [data-testid="stPopover"] button:hover {
+            border-color: var(--cd-brand) !important;
+            color: var(--cd-brand) !important;
+            background: var(--cd-brand-soft) !important;
+        }
+        .st-key-sys_assump_pop_active [data-testid="stPopover"] button {
+            background: var(--cd-brand-soft) !important;
+            border: 1px solid rgba(29, 111, 232, 0.35) !important;
+            color: var(--cd-brand) !important;
+        }
+        .st-key-sys_assump_pop [data-testid="stPopover"] button p,
+        .st-key-sys_assump_pop_active [data-testid="stPopover"] button p {
+            font-size: 0.82rem !important;
+            font-weight: 500 !important;
+            line-height: 1 !important;
+            margin: 0 !important;
+        }
+        /* Clean menu-item rows inside the compact Assumptions popover. */
+        .st-key-sys_chips { width: 272px; max-width: 82vw; gap: 0.16rem !important; }
+        .st-key-sys_chips button {
+            justify-content: flex-start !important;
+            text-align: left !important;
+            border-radius: 8px !important;
+            min-height: 2rem !important;
+            padding: 0.22rem 0.6rem !important;
+            font-weight: 500 !important;
+        }
+        .st-key-sys_chips [data-testid="stBaseButton-secondary"] {
+            background: transparent !important;
+            border-color: transparent !important;
+            color: var(--cd-ink) !important;
+        }
+        .st-key-sys_chips [data-testid="stBaseButton-secondary"]:hover:not(:disabled) {
+            background: rgba(29, 111, 232, 0.06) !important;
+            color: var(--cd-brand) !important;
+        }
+        .st-key-sys_chips [data-testid="stBaseButton-primary"] {
+            background: var(--cd-brand-soft) !important;
+            border-color: rgba(29, 111, 232, 0.22) !important;
+            color: var(--cd-brand) !important;
+        }
+        .st-key-sys_chips button p { font-size: 0.82rem; font-weight: 500; text-align: left; }
+        .st-key-sys_chips button [data-testid="stIconMaterial"] {
+            font-size: 1rem !important;
+            color: var(--cd-muted) !important;
+        }
+        .st-key-sys_chips [data-testid="stBaseButton-primary"] [data-testid="stIconMaterial"] {
+            color: var(--cd-brand) !important;
+        }
+        /* Data tab: header, KPI coverage cards, and clean Data quality cards matching System. */
+        .st-key-dv_header_row [data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }
+        .st-key-dv_header_row [data-testid="stMarkdownContainer"] p { margin-bottom: 0 !important; }
+        .st-key-dv_syn_btn button {
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            border-radius: 999px !important;
+            min-height: 2rem !important;
+            padding: 0.2rem 0.8rem !important;
+            font-size: 0.82rem !important;
+            font-weight: 500 !important;
+            line-height: 1 !important;
+            background: var(--cd-surface) !important;
+            border: 1px solid var(--cd-border) !important;
+            color: var(--cd-ink) !important;
+        }
+        .st-key-dv_syn_btn button:hover:not(:disabled) {
+            border-color: var(--cd-brand) !important;
+            color: var(--cd-brand) !important;
+            background: var(--cd-brand-soft) !important;
+        }
+        .st-key-dv_syn_btn button p { font-size: 0.82rem !important; font-weight: 500 !important; line-height: 1 !important; margin: 0 !important; }
+        /* Unified Data toolbar: exact same label baseline, control height (2.4rem), and crisp white surface. */
+        .st-key-dv_controls {
+            background: var(--cd-surface);
+            border: 1px solid var(--cd-border);
+            border-radius: 12px;
+            padding: 0.65rem 0.85rem 0.75rem;
+            margin: 0.15rem 0 0.35rem;
+        }
+        .st-key-dv_controls [data-testid="stWidgetLabel"] {
+            min-height: 1.35rem !important;
+            margin-bottom: 0.3rem !important;
+            display: flex !important;
+            align-items: center !important;
+        }
+        .st-key-dv_controls [data-testid="stWidgetLabel"] p {
+            font-size: 0.72rem !important;
+            font-weight: 700 !important;
+            text-transform: uppercase !important;
+            letter-spacing: 0.05em !important;
+            color: var(--cd-muted) !important;
+            line-height: 1.2 !important;
+            margin: 0 !important;
+        }
+        .st-key-dv_controls [data-testid="stButtonGroup"] button {
+            min-height: 2.4rem !important;
+            height: 2.4rem !important;
+            font-size: 0.84rem !important;
+            font-weight: 500 !important;
+        }
+        .st-key-dv_controls [data-baseweb="select"] > div {
+            min-height: 2.4rem !important;
+            background: #FAFBFC !important;
+            border: 1px solid var(--cd-border) !important;
+            border-radius: 8px !important;
+            font-size: 0.85rem !important;
+        }
+        .st-key-dv_controls [data-baseweb="select"] > div:focus-within {
+            border-color: var(--cd-brand) !important;
+            background: var(--cd-surface) !important;
+        }
+        .st-key-dv_meta_cards [data-testid="stHorizontalBlock"] { align-items: stretch !important; }
+        .st-key-dv_meta_cards [data-testid="stColumn"] {
+            border: 1px solid var(--cd-border);
+            border-radius: 0.65rem;
+            padding: 0.55rem 0.8rem;
+            background: var(--cd-surface);
+        }
+        .st-key-dv_meta_cards [data-testid="stMarkdownContainer"],
+        .st-key-dv_meta_cards [data-testid="stMarkdownContainer"] p { margin-bottom: 0 !important; }
+        .dv-meta-val {
+            font-size: 0.94rem;
+            font-weight: 600;
+            color: var(--cd-ink);
+            margin: 0.14rem 0;
+            font-variant-numeric: tabular-nums;
+        }
+        [class*="st-key-dq_card_"] {
+            background: var(--cd-surface) !important;
+            padding: 0.7rem 0.9rem !important;
+        }
+        .dq-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: 0.5rem;
+            padding-bottom: 0.45rem;
+            margin-bottom: 0.45rem;
+            border-bottom: 1px solid var(--cd-border);
+        }
+        .dq-title { font-size: 0.92rem; font-weight: 700; color: var(--cd-ink); }
+        .dq-summary { font-size: 0.78rem; color: var(--cd-muted); }
+        .dq-row { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0.3rem 0; }
+        .dq-pill {
+            flex: 0 0 auto;
+            font-size: 0.7rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            border-radius: 999px;
+            padding: 0.08rem 0.5rem;
+            margin-top: 0.1rem;
+        }
+        .dq-ok { color: var(--ev-proved); background: var(--ev-proved-bg); }
+        .dq-info { color: var(--cd-brand); background: var(--cd-brand-soft); }
+        .dq-warn { color: var(--ev-estimated); background: var(--ev-estimated-bg); }
+        .dq-err { color: var(--ev-unsupported); background: var(--ev-unsupported-bg); }
+        .dq-msg { font-size: 0.85rem; color: var(--cd-ink); line-height: 1.45; }
+        .st-key-dv_table_summary {
+            background: var(--cd-surface) !important;
+            padding: 0.75rem 0.95rem !important;
+        }
+        .dv-stat-block {
+            padding: 0.45rem 0;
+            border-bottom: 1px solid rgba(227, 231, 239, 0.75);
+        }
+        .dv-stat-block:last-of-type { border-bottom: none; }
+        .dv-stat-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 0.5rem;
+            font-size: 0.86rem;
+            color: var(--cd-ink);
+            font-variant-numeric: tabular-nums;
+            margin: 0.16rem 0;
+        }
+        .dv-stat-row b { color: var(--cd-muted); font-weight: 600; margin-right: 0.2rem; }
         /* An advisor card: title, why, and a small hand-off to CONDUCTOR — tight. */
         [class*="st-key-card_"] { gap: 0.1rem; }
         /* Its title row never wraps: the title shrinks (and wraps its text). */
@@ -613,8 +1414,8 @@ def inject_css() -> None:
             --ev-unsupported: #C2410C; --ev-unsupported-bg: #FDECE4;
         }
         [class*="st-key-evcard_"] {
-            border: 1px solid var(--cd-border); border-radius: 0.75rem; background: var(--cd-surface);
-            padding: 0.6rem 0.85rem 0.35rem; gap: 0.35rem; box-shadow: var(--cd-shadow);
+            border: 1px solid var(--cd-border); border-radius: 0.7rem; background: #FAFBFC;
+            padding: 0.55rem 0.8rem 0.3rem; gap: 0.3rem; box-shadow: none;
         }
         /* The investigation's record: one row per hypothesis, its verdict as a pill. */
         .inv-card { border: 1px solid var(--cd-border); border-radius: 0.75rem; background: var(--cd-surface);

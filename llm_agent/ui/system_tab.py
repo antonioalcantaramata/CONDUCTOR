@@ -180,8 +180,8 @@ def _render_system_view() -> None:
     st.session_state.setdefault("system_pane", "map")
     pane = st.segmented_control(
         "System view", ["map", "semantics", "assumptions", "names"], key="system_pane", label_visibility="collapsed",
-        format_func={"map": "🗺️ Network map", "semantics": "🧭 CIM layer", "assumptions": "⚙️ Model assumptions",
-                     "names": "🏷️ Names"}.get,
+        format_func={"map": "Network map", "semantics": "CIM layer", "assumptions": "Model assumptions",
+                     "names": "Names"}.get,
         selection_mode="single") or "map"
     if pane == "semantics":
         _render_semantics()
@@ -192,6 +192,12 @@ def _render_system_view() -> None:
     if pane == "names":
         _render_names()
         return
+
+    st.markdown(
+        "<div class='conductor-pane-desc'>Interactive schematic of bus voltages, branch loadings, "
+        "and violations at the active operating point — or coloured by the CIM layer.</div>",
+        unsafe_allow_html=True,
+    )
 
     if proposals:
         st.segmented_control(
@@ -311,32 +317,55 @@ _GENERATORS_WHEN = (
     "dropped and named. Earlier results are not recomputed; every new result lists the units that "
     "differ from the network as loaded. Kept for this network across restarts; CONDUCTOR can read "
     "and change it too, when you ask.")
-_GENERATORS_EXPLAINED = """
-| Value | What it means | Changing it affects |
-|---|---|---|
-| **The table a unit is in** (its control) | *Voltage control*: the unit holds its bus voltage, producing or absorbing whatever reactive power that takes. *Fixed power factor*: it injects its active power with reactive power in a fixed ratio; its bus voltage is free to move. *Fixed Q*: it injects or absorbs a set reactive power whatever its active power. Large synchronous machines usually control voltage; inverter-based units (solar, wind, batteries) usually run at a fixed power factor. | Voltages near the unit, reactive flows, losses and the reactive power imported from the grid — in every study. Change it in the unit's **Edit** form; the unit moves to the other table. |
-| **V set-point** | The voltage the unit holds (voltage control, condensers). | Higher V raises the voltages around it and its reactive output. |
-| **Reactive output** | A fixed-Q unit's set reactive power: positive injects (raises nearby voltage), negative absorbs. | Reactive power and voltages around the unit, whatever its active output. |
-| **Power factor** | The fixed ratio of reactive to active power, Q = P · tan(acos pf), injecting or absorbing (absorbing lowers nearby voltage). 1.00 = none. | Reactive power and voltages around the unit. |
-| **Reactive range** | The unit's reactive capability (lowest to highest output). | **OPF:** the unit stays within it. **Power flows** (security assessment, N-1) do not enforce it — they report each unit's Q against it. |
-| **Dispatchable** | Whether the OPF and flexibility studies may change the unit's active power. | No: it keeps its measured output in every optimisation (fewer corrective options). Assessments are not affected. |
-| **Pmax**, **Bus** | Capacity and location, from the network file. | — (read-only) |
-| **changed** | The unit differs from the network as loaded. | — |
-
-**Condensers** have no active power, so they are always on voltage control and never dispatched;
-only their set-point and reactive range can change. A generator at a fixed power factor keeps the
-set-point and range it had, so switching it back to voltage control restores them.
-"""
+_GENERATORS_GUIDE_ITEMS: list[tuple[str, str, str]] = [
+    (
+        "Control table",
+        "Voltage control holds bus V via Q; Fixed power factor keeps a fixed Q/P ratio; Fixed Q injects/absorbs set Mvar.",
+        "Affects nearby voltages, reactive flows, losses, and grid import.",
+    ),
+    (
+        "V set-point",
+        "Voltage held by voltage-controlled units and condensers (p.u.).",
+        "Higher V raises nearby voltages and reactive output.",
+    ),
+    (
+        "Reactive output",
+        "Fixed-Q set-point: positive injects (raises voltage), negative absorbs.",
+        "Applies regardless of active power output.",
+    ),
+    (
+        "Power factor",
+        "Fixed ratio Q = P · tan(acos pf); 1.00 means zero reactive power.",
+        "Absorbing lowers nearby voltage; injecting raises it.",
+    ),
+    (
+        "Reactive range",
+        "Unit's reactive capability (Qmin to Qmax).",
+        "Enforced in OPF; reported against limits in power flows.",
+    ),
+    (
+        "Dispatchable",
+        "Whether OPF / flexibility studies may adjust active power.",
+        "Off = fixed at measured output (fewer corrective options).",
+    ),
+    (
+        "Pmax · Bus · changed",
+        "Capacity and location from the case file (read-only); changed flags edits.",
+        "Condensers always control voltage and are never dispatched.",
+    ),
+]
 
 
 def _render_unit_table(group: str, group_rows: list[dict], editable: bool) -> None:
-    """One kind of unit as a plain-text table (crisp at any zoom), each row
-    with its Edit button."""
+    """One kind of unit as a compact plain-text table, each row with a subtle hover Edit action."""
     spec = _gen_table.GROUPS[group]
     st.markdown(f"**{spec['title']}** · {len(group_rows)}")
     st.caption(spec["caption"])
-    widths = [1.0] * len(spec["columns"]) + [0.45]
-    with st.container(border=True, key=f"gentable_{group}", gap="small"):
+    widths = [1.0] * len(spec["columns"]) + [0.28]
+    table_kwargs: dict = {"border": True, "key": f"gentable_{group}", "gap": "small"}
+    if len(group_rows) > 10:
+        table_kwargs["height"] = 360
+    with st.container(**table_kwargs):
         head = st.columns(widths, vertical_alignment="center")
         for col, name in zip(head, spec["columns"]):
             col.markdown(f"<span class='gen-head'>{html.escape(name)}</span>", unsafe_allow_html=True)
@@ -347,8 +376,8 @@ def _render_unit_table(group: str, group_rows: list[dict], editable: bool) -> No
                     mark = " <span class='gen-changed'>changed</span>" if k == 0 and row["changed"] else ""
                     col.markdown(f"<span class='gen-cell'>{html.escape(text)}</span>{mark}",
                                  unsafe_allow_html=True)
-                cols[-1].button("Edit", key=f"gen_edit_{row['unit']}", type="tertiary", disabled=not editable,
-                                icon=":material/edit:",
+                cols[-1].button("", key=f"gen_edit_{row['unit']}", type="tertiary", disabled=not editable,
+                                icon=":material/edit:", help="Edit unit",
                                 on_click=lambda name=row["unit"]: st.session_state.update(_gen_editing=name))
 
 
@@ -414,27 +443,51 @@ def _edit_unit_dialog(unit: dict) -> None:
 def _render_plain_table(key: str, title: str, caption: str, columns: list[str], rows: list[dict],
                         on_edit, *, mark: str = "changed", flag: str = "changed", ident: str = "unit",
                         widths: list[float] | None = None) -> None:
-    """A plain-text table (crisp at any zoom), each row with its Edit button —
-    the generator panel's look, for costs and names alike."""
+    """A compact plain-text table with optional search filter and scroll cap for long lists."""
     if title:
         st.markdown(f"**{title}** · {len(rows)}")
     if caption:
         st.caption(caption)
-    widths = (widths or [1.0] * len(columns)) + [0.85 if len(columns) > 7 else 0.6]
-    with st.container(border=True, key=f"gentable_{key}", gap="small"):
-        head = st.columns(widths, vertical_alignment="center")
+    shown_rows = rows
+    if len(rows) > 10:
+        with st.container(key=f"tbl_filter_{key}"):
+            q = st.text_input(
+                "Filter",
+                value="",
+                label_visibility="collapsed",
+                placeholder=f"Filter {len(rows)} items…",
+                key=f"tbl_q_{key}",
+            ).strip().lower()
+        if q:
+            shown_rows = [r for r in rows if any(q in str(c).lower() for c in r["cells"])]
+    narrow = len(columns) <= 2
+    if widths:
+        col_widths = list(widths) + [0.32 if len(columns) <= 5 else 0.45]
+    elif narrow:
+        col_widths = [2.4, 0.8, 0.35][: len(columns)] + [0.35]
+    else:
+        col_widths = [1.0] * len(columns) + [0.35]
+    table_key = f"gentable_narrow_{key}" if narrow else f"gentable_{key}"
+    table_kwargs: dict = {"border": True, "key": table_key, "gap": "small"}
+    if len(shown_rows) > 10:
+        table_kwargs["height"] = 360
+    with st.container(**table_kwargs):
+        head = st.columns(col_widths, vertical_alignment="center")
         for col, name in zip(head, columns):
             col.markdown(f"<span class='gen-head'>{html.escape(name)}</span>", unsafe_allow_html=True)
-        for n, row in enumerate(rows):
+        if not shown_rows:
+            st.caption("No matching items.")
+            return
+        for n, row in enumerate(shown_rows):
             with st.container(key=f"genrow_{key}_{n}"):
-                cols = st.columns(widths, vertical_alignment="center")
+                cols = st.columns(col_widths, vertical_alignment="center")
                 for k, (col, text) in enumerate(zip(cols, row["cells"])):
                     tag = f" <span class='gen-changed'>{mark}</span>" if k == 0 and row.get(flag) else ""
                     col.markdown(f"<span class='gen-cell'>{html.escape(str(text))}</span>{tag}",
                                  unsafe_allow_html=True)
                 if row.get("editable", True):
-                    cols[-1].button("Edit", key=f"edit_{key}_{n}", type="tertiary", icon=":material/edit:",
-                                    on_click=on_edit, args=(row[ident],))
+                    cols[-1].button("", key=f"edit_{key}_{n}", type="tertiary", icon=":material/edit:",
+                                    help="Edit", on_click=on_edit, args=(row[ident],))
 
 
 def _render_unit_costs() -> None:
@@ -633,6 +686,58 @@ def _render_cim_model(rows: list[dict]) -> None:
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=min(420, 38 + 35 * len(rows)))
 
 
+def _render_cim_export_controls(data: dict) -> None:
+    """Export CIM/CGMES files, round-trip check, and proposal difference inside a compact popover."""
+    key = (_live_fingerprint(), st.session_state.get("_assumptions_key"), st.session_state.get("current_ts"))
+    ready = st.session_state.get("_sem_export")
+    with st.container(key="sem_export_pop"):
+        if not ready or ready.get("key") != key:
+            st.caption("CIM (RDF/XML, JSON-LD) & CGMES package.")
+            if st.button("Prepare CIM export…", key="sem_export", icon=":material/download:",
+                         width="stretch", type="primary",
+                         help="What CONDUCTOR knows about this network, as CIM (CIM100), with the basis of each fact "
+                              "in a namespace of its own — readable by CIM tools and SPARQL."):
+                files = {}
+                try:
+                    with httpx.Client(timeout=HTTP_TIMEOUT) as client:
+                        for fmt in ("xml", "jsonld"):
+                            r = client.get(f"{_cfg.BASE_URL}/api/network/cim", params={"format": fmt})
+                            r.raise_for_status()
+                            files[fmt] = r.content
+                        r = client.get(f"{_cfg.BASE_URL}/api/network/cim/package")
+                        if r.status_code == 200:
+                            files["package"] = r.content
+                            files["package_kind"] = r.headers.get("x-conductor-model", "original")
+                            files["package_name"] = (r.headers.get("content-disposition", "").split('filename="')[-1]
+                                                     .rstrip('"') or "model-with-conductor.zip")
+                    st.session_state._sem_export = {"key": key, **files}
+                    st.rerun()
+                except Exception as exc:  # noqa: BLE001
+                    st.warning(f"The export could not be prepared: {exc}")
+        else:
+            st.download_button("CIM RDF/XML", ready["xml"], file_name="conductor-network.xml",
+                               mime="application/rdf+xml", key="sem_export_xml", icon=":material/download:",
+                               width="stretch")
+            st.download_button("JSON-LD", ready["jsonld"], file_name="conductor-network.jsonld",
+                               mime="application/ld+json", key="sem_export_jsonld", icon=":material/download:",
+                               width="stretch")
+            if ready.get("package"):
+                written = ready.get("package_kind") == "written"
+                st.download_button(
+                    "The network as CGMES" if written else "Your model + CONDUCTOR's additions", ready["package"],
+                    file_name=ready.get("package_name") or "model-with-conductor.zip", mime="application/zip",
+                    key="sem_export_package", icon=":material/download:", width="stretch",
+                    help=("This network did not come as CIM: CONDUCTOR writes it as CGMES 2.4.15 (EQ, SSH, TP) from its "
+                          "data, readable by other CIM tools, with what CGMES has no place for kept beside it."
+                          if written else
+                          "The CIM model as you uploaded it, untouched, and one more profile with what CONDUCTOR adds "
+                          "(sources, categories, feeders, roles, and how each is known), by the model's own identifiers: "
+                          "nothing of your model is regenerated."))
+        if not data.get("cim_model"):
+            _render_written_model()
+        _render_proposal_difference()
+
+
 def _render_semantics() -> None:
     """What each element is — a unit's energy source, a load's category, a
     bus's voltage level and substation, a branch's ends and rating, where the
@@ -646,13 +751,29 @@ def _render_semantics() -> None:
     if data is None:
         st.caption("Could not read the network description from the backend.")
         return
-    st.caption("What each element of the network is, and how CONDUCTOR knows it: **stated** by the network, read "
-               "from its **name**, **inferred** by a rule, or **unknown** — never guessed. The agent answers from "
-               "these facts and every answer is checked against them. The studies use them too: only wind and solar "
-               "units are scaled or uncertain, and they can only be curtailed; the synthetic data follow each unit's "
-               "source and each load's category; an outage study checks the ties that could restore supply. Set "
-               "what the network does not say (**Edit**): kept for this network across restarts, and what you tell "
-               "CONDUCTOR in the chat is recorded here too.")
+    c_intro, c_actions = st.columns([0.74, 0.26], vertical_alignment="center")
+    c_intro.markdown(
+        "<div class='conductor-pane-desc'>What each element is and how CONDUCTOR knows it — "
+        "<b>stated</b>, <b>named</b>, <b>inferred</b>, or <b>unknown</b> (never guessed).</div>",
+        unsafe_allow_html=True,
+    )
+    with c_actions, st.container(horizontal=True, horizontal_alignment="right", gap="small", key="sem_top_actions"):
+        with st.popover("Export", icon=":material/download:", width="content"):
+            _render_cim_export_controls(data)
+        with st.popover("How it works", icon=":material/help_outline:", width="content"):
+            with st.container(key="guide_pop_cim"):
+                st.markdown(
+                    "<div class='guide-item'><div class='guide-term'>Four evidence levels</div>"
+                    "<div class='guide-def'>Every element is tagged <b>stated</b> (from the file), <b>named</b>, "
+                    "<b>inferred</b> by rule, or <b>unknown</b> — never guessed.</div></div>"
+                    "<div class='guide-item'><div class='guide-term'>Used by studies & agent</div>"
+                    "<div class='guide-def'>Only wind/solar units are scaled or curtailed; synthetic profiles follow "
+                    "source and load category; outage studies check feeder ties.</div></div>"
+                    "<div class='guide-item'><div class='guide-term'>Editable & persistent</div>"
+                    "<div class='guide-def'>Set unknowns via the pencil icon (or in chat). Changes persist for this "
+                    "network across restarts.</div></div>",
+                    unsafe_allow_html=True,
+                )
     _render_data_issues()
     with st.container(key="sem_headline"):
         items = _sem_view.headline(data) + [h for h in [_sem_view.model_headline(data)] if h]
@@ -661,42 +782,80 @@ def _render_semantics() -> None:
                          f"<div class='sem-value'>{html.escape(value)}</div>"
                          f"<div class='sem-how'>{html.escape(how)}</div>", unsafe_allow_html=True)
 
-    kinds = [k for k in ("units", "loads") if data.get(k)] + (["model"] if data.get("cim_model") else [])
-    if kinds:
-        st.session_state.setdefault("sem_picture", kinds[0])
-        if st.session_state.sem_picture not in kinds:
-            st.session_state.sem_picture = kinds[0]
-        shown = st.segmented_control("Picture", kinds, key="sem_picture", label_visibility="collapsed",
-                                     format_func={"units": "Units by energy source",
-                                                  "loads": "Loads by category",
-                                                  "model": "The CIM model"}.get) or kinds[0]
-        c_fig, c_key = st.columns([3, 1], vertical_alignment="center")
-        c_fig.plotly_chart(_sem_view.figure(data, shown), width="stretch", theme=None,
-                           config={"displayModeBar": False})
-        c_key.markdown(f"**{_sem_view.KINDS[shown]['legend']}**<br>" + "<br>".join(
-            f"<span class='sem-swatch' style='background:{c}'></span>{html.escape(v)}"
-            for v, c in _sem_view.legend(data, shown)), unsafe_allow_html=True)
-        c_key.caption("What the layer does with each class of the model the network came from: described, "
-                      "read into other entries, the source tool's solution (checked against CONDUCTOR's), or kept "
-                      "in the model only. Everything is kept. Click a ring to zoom in." if shown == "model" else
-                      "Voltage level › substation › element. A lighter shade: read from the name or inferred, "
-                      "not stated. Grey: the network does not say. Click a ring to zoom in.")
-
     units, loads = _sem_view.unit_rows(data), _sem_view.load_rows(data)
     lines, trafos, buses = _sem_view.line_table(data), _sem_view.trafo_table(data), _sem_view.bus_table(data)
     switches, feeders, shunts = _sem_view.switch_table(data), _sem_view.feeder_table(data), _sem_view.shunt_table(data)
     values = _sem_view.data_table(data)
     model_rows, other_rows = _sem_view.model_table(data), _sem_view.other_table(data)
-    tabs = [(f"Units · {len(units)}", "units"), (f"Loads · {len(loads)}", "loads"),
-            (f"Lines · {len(lines)}", "lines"), (f"Transformers · {len(trafos)}", "trafos"),
-            (f"Buses · {len(buses)}", "buses"), (f"Switches · {len(switches)}", "switches"),
-            (f"Feeders · {len(feeders)}", "feeders"), (f"Shunts · {len(shunts)}", "shunts"),
-            (f"Data · {len(values)}", "data"), (f"Other equipment · {len(other_rows)}", "other"),
-            (f"CIM model · {len(model_rows)} classes", "model")]
+    kinds = [k for k in ("units", "loads") if data.get(k)] + (["model"] if data.get("cim_model") else [])
+    has_declared = any(r["declared"] for r in units + loads)
+
+    tabs: list[tuple[str, str]] = []
+    if kinds:
+        tabs.append(("Overview", "overview"))
+    tabs.append(("Look around", "around"))
+    tabs += [
+        (f"Units · {len(units)}", "units"),
+        (f"Loads · {len(loads)}", "loads"),
+        (f"Lines · {len(lines)}", "lines"),
+        (f"Transformers · {len(trafos)}", "trafos"),
+        (f"Buses · {len(buses)}", "buses"),
+        (f"Switches · {len(switches)}", "switches"),
+        (f"Feeders · {len(feeders)}", "feeders"),
+        (f"Shunts · {len(shunts)}", "shunts"),
+        (f"Data · {len(values)}", "data"),
+        (f"Other equipment · {len(other_rows)}", "other"),
+        (f"CIM model · {len(model_rows)} classes", "model"),
+    ]
     tabs = [t for t in tabs if not t[0].endswith(" 0") and not t[0].endswith(" 0 classes")]
+
     for (_title, kind), tab in zip(tabs, st.tabs([t[0] for t in tabs])):
         with tab:
-            if kind in ("units", "loads"):
+            if kind == "overview":
+                st.session_state.setdefault("sem_picture", kinds[0])
+                if st.session_state.sem_picture not in kinds:
+                    st.session_state.sem_picture = kinds[0]
+                shown = st.segmented_control(
+                    "Picture", kinds, key="sem_picture", label_visibility="collapsed",
+                    format_func={"units": "Units by energy source",
+                                 "loads": "Loads by category",
+                                 "model": "The CIM model"}.get,
+                ) or kinds[0]
+                c_fig, c_key = st.columns([0.68, 0.32], gap="large", vertical_alignment="top")
+                c_fig.plotly_chart(_sem_view.figure(data, shown), width="stretch", theme=None,
+                                   config={"displayModeBar": False})
+                with c_key, st.container(border=True, key="sem_legend_card"):
+                    st.markdown(
+                        f"<div class='dq-head'><span class='dq-title'>{html.escape(_sem_view.KINDS[shown]['legend'])}</span></div>",
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(
+                        "<br>".join(
+                            f"<span class='sem-swatch' style='background:{c}'></span>{html.escape(v)}"
+                            for v, c in _sem_view.legend(data, shown)
+                        ),
+                        unsafe_allow_html=True,
+                    )
+                    st.caption(
+                        "What the layer does with each class of the model the network came from: described, "
+                        "read into other entries, the source tool's solution (checked against CONDUCTOR's), or kept "
+                        "in the model only. Everything is kept. Click a ring to zoom in."
+                        if shown == "model"
+                        else "Voltage level › substation › element. Lighter shade: named or inferred, not stated. "
+                             "Grey: unknown. Click a ring to zoom in."
+                    )
+                    ext = data.get("external_grids") or []
+                    if ext:
+                        st.divider()
+                        st.markdown("<div class='sem-label'>External grid</div>", unsafe_allow_html=True)
+                        for e in ext:
+                            over = (
+                                "over " + ", ".join(_sem_view.short_label(b) for b in e["branches"])
+                                if e["branches"]
+                                else "no outgoing branch"
+                            )
+                            st.caption(f"**{e['bus']}** ({e['substation']}) · {over}")
+            elif kind in ("units", "loads"):
                 rows = units if kind == "units" else loads
                 n_unknown = sum(r["value"] == "unknown" for r in rows)
                 what = "source" if kind == "units" else "category"
@@ -708,8 +867,15 @@ def _render_semantics() -> None:
                     lambda name, kind=kind: st.session_state.update(_sem_editing=(kind, name)),
                     mark="declared", flag="declared",
                     widths=[1.1, 1.0, 0.8, 0.8, 1.9] if kind == "units" else [1.1, 1.0, 0.9, 0.8, 1.6, 0.7])
+                if has_declared and st.button(
+                    "Forget declared facts", key=f"sem_reset_{kind}", icon=":material/restart_alt:"
+                ):
+                    _api_request("post", "/api/network/declare", {"reset": True}, error_key="_sem_error")
+                    st.rerun()
             elif kind == "model":
                 _render_cim_model(model_rows)
+            elif kind == "around":
+                _render_around(data)
             else:
                 table = {"lines": lines, "trafos": trafos, "buses": buses, "switches": switches,
                          "feeders": feeders, "shunts": shunts, "data": values, "other": other_rows}[kind]
@@ -732,66 +898,6 @@ def _render_semantics() -> None:
                                      "the studies do not see."}[kind])
                 st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch",
                              height=min(420, 38 + 35 * len(table)))
-    # The export on demand: a large network's RDF is megabytes, not worth fetching on every render.
-    # The export carries the operating point at the clock's moment too: it is redone when the clock moves.
-    key = (_live_fingerprint(), st.session_state.get("_assumptions_key"), st.session_state.get("current_ts"))
-    ready = st.session_state.get("_sem_export")
-    if not ready or ready.get("key") != key:
-        if st.button("Export as CIM…", key="sem_export", icon=":material/download:",
-                     help="What CONDUCTOR knows about this network, as CIM (CIM100), with the basis of each fact "
-                          "in a namespace of its own — readable by CIM tools and SPARQL."):
-            files = {}
-            try:
-                with httpx.Client(timeout=HTTP_TIMEOUT) as client:
-                    for fmt in ("xml", "jsonld"):
-                        r = client.get(f"{_cfg.BASE_URL}/api/network/cim", params={"format": fmt})
-                        r.raise_for_status()
-                        files[fmt] = r.content
-                    # Its CIM model: the one it came as, untouched, or the CGMES written from its data — each with
-                    # CONDUCTOR's additions beside it.
-                    r = client.get(f"{_cfg.BASE_URL}/api/network/cim/package")
-                    if r.status_code == 200:
-                        files["package"] = r.content
-                        files["package_kind"] = r.headers.get("x-conductor-model", "original")
-                        files["package_name"] = (r.headers.get("content-disposition", "").split('filename="')[-1]
-                                                 .rstrip('"') or "model-with-conductor.zip")
-                st.session_state._sem_export = {"key": key, **files}
-                st.rerun()
-            except Exception as exc:  # noqa: BLE001
-                st.warning(f"The export could not be prepared: {exc}")
-    else:
-        c_rdf, c_jl, c_pkg = st.columns([1, 1, 2])
-        c_rdf.download_button("CIM RDF/XML", ready["xml"], file_name="conductor-network.xml",
-                              mime="application/rdf+xml", key="sem_export_xml", icon=":material/download:")
-        c_jl.download_button("JSON-LD", ready["jsonld"], file_name="conductor-network.jsonld",
-                             mime="application/ld+json", key="sem_export_jsonld", icon=":material/download:")
-        if ready.get("package"):
-            written = ready.get("package_kind") == "written"
-            c_pkg.download_button(
-                "The network as CGMES" if written else "Your model + CONDUCTOR's additions", ready["package"],
-                file_name=ready.get("package_name") or "model-with-conductor.zip", mime="application/zip",
-                key="sem_export_package", icon=":material/download:",
-                help=("This network did not come as CIM: CONDUCTOR writes it as CGMES 2.4.15 (EQ, SSH, TP) from its "
-                      "data, readable by other CIM tools, with what CGMES has no place for kept beside it."
-                      if written else
-                      "The CIM model as you uploaded it, untouched, and one more profile with what CONDUCTOR adds "
-                      "(sources, categories, feeders, roles, and how each is known), by the model's own identifiers: "
-                      "nothing of your model is regenerated."))
-    if not data.get("cim_model"):
-        _render_written_model()
-    _render_proposal_difference()
-    if st.button("Forget everything I set", key="sem_reset",
-                 disabled=not any(r["declared"] for r in units + loads)):
-        _api_request("post", "/api/network/declare", {"reset": True}, error_key="_sem_error")
-        st.rerun()
-    ext = data.get("external_grids") or []
-    if ext:
-        st.markdown("**External grid**")
-        for e in ext:
-            over = (("its power comes in over " + ", ".join(_sem_view.short_label(b) for b in e["branches"]))
-                    if e["branches"] else "no line or transformer leaves its substation")
-            st.caption(f"Connected at **{e['bus']}** ({e['substation']}); {over}.")
-    _render_around(data)
     editing = st.session_state.pop("_sem_editing", None)
     if editing:
         kind, name = editing
@@ -805,13 +911,13 @@ def _render_around(data: dict) -> None:
     supplied, what would lose supply without it: what the agent reads with
     describe_network(about="around")."""
     from urllib.parse import urlencode
-    st.markdown("**Look around an element**")
     choices = _sem_view.around_choices(data)
-    picked = st.selectbox("Element", [c[0] for c in choices], index=None, key="sem_around",
-                          placeholder="A substation, bus, line, transformer, unit or load",
-                          label_visibility="collapsed")
+    with st.container(key="sem_around_picker"):
+        picked = st.selectbox("Inspect element", [c[0] for c in choices], index=None, key="sem_around",
+                              placeholder="Choose a substation, bus, line, transformer, unit or load…",
+                              label_visibility="collapsed")
     if not picked:
-        st.caption("What it is connected to, how it is supplied, and what would lose supply without it.")
+        st.caption("See what an element is connected to, how it is supplied, and what would lose supply without it.")
         return
     name = dict(choices)[picked]
     result = _api_request("get", "/api/network/semantics?" + urlencode({"about": "around", "element": name}),
@@ -872,10 +978,11 @@ def _render_names() -> None:
         st.caption("Could not read the element names from the backend.")
         return
     renamed = data.get("renamed") or []
-    st.caption("Give elements the names your team uses. Every chart, table and answer uses them from the next "
-               "study on; the data stay matched to the names the network was loaded with, and a bus's lines and "
-               "transformers are relabelled with it. Kept for this network across restarts; CONDUCTOR can rename "
-               "too, when you ask.")
+    st.markdown(
+        "<div class='conductor-pane-desc'>Rename elements to match your team's labels. "
+        "Applied from the next study on and kept across restarts.</div>",
+        unsafe_allow_html=True,
+    )
     elements = data.get("elements") or {}
     kinds = [k for k in _sys_table.NAME_KINDS if elements.get(k)]
     if not kinds:
@@ -928,19 +1035,27 @@ def _edit_name_dialog(kind: str, row: dict) -> None:
 
 
 def _render_model_assumptions(assumptions: dict) -> None:
-    """The assumptions every study is built on: how loads draw reactive power
-    and how each unit is modelled."""
-    st.caption("What every study assumes beyond the data. Changes take effect from the next study; "
-               "nothing needs to be regenerated.")
-    _render_generator_models()
-    st.divider()
-    _render_unit_costs()
-    st.divider()
-    _render_load_pf(assumptions)
+    """The assumptions every study is built on: unit models, costs, and load reactive power."""
+    st.markdown(
+        "<div class='conductor-pane-desc'>Assumptions applied to every study beyond the loaded data. "
+        "Changes take effect on the next study — nothing needs to be regenerated.</div>",
+        unsafe_allow_html=True,
+    )
+    t_gen, t_costs, t_pf = st.tabs(
+        ["Generators", "Costs", "Load power factor"],
+        key="assumptions_tabs",
+    )
+    with t_gen:
+        _render_generator_models()
+    with t_costs:
+        _render_unit_costs()
+    with t_pf:
+        _render_load_pf(assumptions)
 
 
-def _open_assumptions() -> None:
+def _open_assumptions(tab: str = "Generators") -> None:
     st.session_state.system_pane = "assumptions"
+    st.session_state.assumptions_tabs = tab
 
 
 def _open_cim_layer() -> None:
@@ -952,8 +1067,7 @@ def _toggle_nominal() -> None:
 
 
 def _render_system_header(payload: dict, assumptions: dict) -> None:
-    """One line for the network, then the assumptions every study uses, always
-    in view — each chip opens them (the nominal chip switches the point)."""
+    """Compact one-row header: network summary on the left, Assumptions popover on the right."""
     counts = payload.get("counts") or {}
     parts = [f"{counts.get(k, '—')} {label}" for k, label in (
         ("buses", "buses"), ("lines", "lines"), ("trafos", "transformers"),
@@ -966,50 +1080,111 @@ def _render_system_header(payload: dict, assumptions: dict) -> None:
                  else f"every bus at {levels[0]:g} kV")
     else:
         volts = ", ".join(f"{v:g} kV" for v in levels) or "unknown voltage levels"
-    st.markdown(f"**{html.escape(str(payload.get('name', 'Network')))}** · " + " · ".join(parts))
-    st.caption(volts)
 
     pf = assumptions.get("load_power_factor") or {}
     pf_changed = pf.get("source") not in (None, "default")
     n_changed = len(assumptions.get("generator_model") or {})
+    n_costs = len(assumptions.get("unit_costs") or {})
+    layer = assumptions.get("cim_layer") or {}
     timeline = _tl.Timeline.from_payload(_fetch_timeline())
     nominal_on = bool(st.session_state.get("op_nominal")) and timeline.nominal_available
-    with st.container(horizontal=True, vertical_alignment="center", gap="small", key="sys_chips"):
-        st.caption("Assumptions", width="content")
-        q_measured = ((assumptions.get("reactive_measured") or {}).get("measurements") or {}).get("consumption")
-        if pf and q_measured:
-            st.button(f"Loads Q measured · pf {pf['value']:.2f} for gaps", key="chip_pf",
-                      type="primary" if pf_changed else "secondary",
-                      help="The data carry reactive demand; the power factor fills only missing values — "
-                           "open the model assumptions", on_click=_open_assumptions)
-        elif pf:
-            st.button(f"Loads pf {pf['value']:.2f}" + (" · changed" if pf_changed else ""),
-                      key="chip_pf", type="primary" if pf_changed else "secondary",
-                      help="The power factor every study gives measured loads — open the model assumptions",
-                      on_click=_open_assumptions)
-        st.button("Generators · " + (f"{n_changed} changed" if n_changed else "as loaded"),
-                  key="chip_gen", type="primary" if n_changed else "secondary",
-                  help="How each unit is modelled — open the model assumptions", on_click=_open_assumptions)
-        n_costs = len(assumptions.get("unit_costs") or {})
-        st.button("Costs · " + (f"{n_costs} changed" if n_costs else "defaults"),
-                  key="chip_costs", type="primary" if n_costs else "secondary",
-                  help="What each unit costs to produce and to redispatch — open the model assumptions",
-                  on_click=_open_assumptions)
-        layer = assumptions.get("cim_layer") or {}
-        parts = [f"{layer['declared']} declared"] if layer.get("declared") else []
-        if layer.get("units_unknown"):
-            parts.append(f"{layer['units_unknown']} unit{'s' if layer['units_unknown'] != 1 else ''} unknown")
-        st.button("CIM layer · " + (" · ".join(parts) or "as loaded"), key="chip_cim",
-                  type="primary" if layer.get("declared") else "secondary",
-                  help=("The facts you declared, and the units whose energy source the network does not state "
-                        "(not treated as wind or solar until you declare them). Click to open the CIM layer."),
-                  on_click=_open_cim_layer)
-        st.button("Nominal point · " + ("on" if nominal_on else "off"), key="chip_nominal",
-                  type="primary" if nominal_on else "secondary", disabled=not timeline.nominal_available,
-                  help=("Studies use the network's own operating point instead of a moment of the data — "
-                        "click to switch (also in the sidebar)." if timeline.nominal_available
-                        else f"Not available for this network. {timeline.nominal_reason}"),
-                  on_click=_toggle_nominal)
+    n_active = (
+        int(pf_changed)
+        + int(bool(n_changed))
+        + int(bool(n_costs))
+        + int(bool(layer.get("declared")))
+        + int(nominal_on)
+    )
+
+    with st.container(key="sys_header_row"):
+        c_title, c_pop = st.columns([0.80, 0.20], vertical_alignment="center")
+        with c_title, st.container(horizontal=True, vertical_alignment="center", gap="small", key="sys_title_line"):
+            st.markdown(f"**{html.escape(str(payload.get('name', 'Network')))}** · " + " · ".join(parts), width="content")
+            st.caption(volts, width="content")
+        with c_pop:
+            pop_key = "sys_assump_pop_active" if n_active else "sys_assump_pop"
+            pop_label = f"Assumptions · {n_active} active" if n_active else "Assumptions"
+            with st.container(horizontal=True, horizontal_alignment="right", key=pop_key):
+                with st.popover(pop_label, icon=":material/tune:", width="content"):
+                    with st.container(key="sys_chips"):
+                        q_measured = (
+                            (assumptions.get("reactive_measured") or {}).get("measurements") or {}
+                        ).get("consumption")
+                        if pf and q_measured:
+                            st.button(
+                                f"Loads Q measured · pf {pf['value']:.2f} for gaps",
+                                key="chip_pf",
+                                icon=":material/electric_bolt:",
+                                type="primary" if pf_changed else "secondary",
+                                width="stretch",
+                                help="The data carry reactive demand; the power factor fills only missing values — "
+                                     "open Load power factor",
+                                on_click=_open_assumptions,
+                                args=("Load power factor",),
+                            )
+                        elif pf:
+                            st.button(
+                                f"Loads pf {pf['value']:.2f}" + (" · changed" if pf_changed else ""),
+                                key="chip_pf",
+                                icon=":material/electric_bolt:",
+                                type="primary" if pf_changed else "secondary",
+                                width="stretch",
+                                help="The power factor every study gives measured loads — open Load power factor",
+                                on_click=_open_assumptions,
+                                args=("Load power factor",),
+                            )
+                        st.button(
+                            "Generators · " + (f"{n_changed} changed" if n_changed else "as loaded"),
+                            key="chip_gen",
+                            icon=":material/precision_manufacturing:",
+                            type="primary" if n_changed else "secondary",
+                            width="stretch",
+                            help="How each unit is modelled — open Generators",
+                            on_click=_open_assumptions,
+                            args=("Generators",),
+                        )
+                        st.button(
+                            "Costs · " + (f"{n_costs} changed" if n_costs else "defaults"),
+                            key="chip_costs",
+                            icon=":material/payments:",
+                            type="primary" if n_costs else "secondary",
+                            width="stretch",
+                            help="What each unit costs to produce and to redispatch — open Costs",
+                            on_click=_open_assumptions,
+                            args=("Costs",),
+                        )
+                        cim_parts = [f"{layer['declared']} declared"] if layer.get("declared") else []
+                        if layer.get("units_unknown"):
+                            cim_parts.append(
+                                f"{layer['units_unknown']} unit{'s' if layer['units_unknown'] != 1 else ''} unknown"
+                            )
+                        st.button(
+                            "CIM layer · " + (" · ".join(cim_parts) or "as loaded"),
+                            key="chip_cim",
+                            icon=":material/schema:",
+                            type="primary" if layer.get("declared") else "secondary",
+                            width="stretch",
+                            help=(
+                                "The facts you declared, and the units whose energy source the network does not state "
+                                "(not treated as wind or solar until you declare them). Click to open the CIM layer."
+                            ),
+                            on_click=_open_cim_layer,
+                        )
+                        st.button(
+                            "Nominal point · " + ("on" if nominal_on else "off"),
+                            key="chip_nominal",
+                            icon=":material/push_pin:",
+                            type="primary" if nominal_on else "secondary",
+                            width="stretch",
+                            disabled=not timeline.nominal_available,
+                            help=(
+                                "Studies use the network's own operating point instead of a moment of the data — "
+                                "click to switch (also in the sidebar)."
+                                if timeline.nominal_available
+                                else f"Not available for this network. {timeline.nominal_reason}"
+                            ),
+                            on_click=_toggle_nominal,
+                        )
 
 
 def _render_generator_models() -> None:
@@ -1018,8 +1193,23 @@ def _render_generator_models() -> None:
     data = _generators_request("get")
     error = st.session_state.pop("_gen_error", None)
     n_changed = len((data or {}).get("changed") or {})
-    st.markdown("##### Generators — how each unit is modelled"
-                + (f" · {n_changed} changed" if n_changed else ""))
+    c_gen_h, c_gen_help = st.columns([0.82, 0.18], vertical_alignment="center")
+    c_gen_h.markdown(
+        "##### Generators — how each unit is modelled"
+        + (f" · {n_changed} changed" if n_changed else "")
+    )
+    with c_gen_help, st.container(horizontal=True, horizontal_alignment="right", key="sem_top_actions_gen"):
+        with st.popover("Column guide", icon=":material/help_outline:", width="content"):
+            with st.container(key="guide_pop_gen"):
+                blocks = "".join(
+                    f"<div class='guide-item'>"
+                    f"<div class='guide-term'>{html.escape(term)}</div>"
+                    f"<div class='guide-def'>{html.escape(defn)}</div>"
+                    f"<div class='guide-effect'>{html.escape(eff)}</div>"
+                    f"</div>"
+                    for term, defn, eff in _GENERATORS_GUIDE_ITEMS
+                )
+                st.markdown(blocks, unsafe_allow_html=True)
     with st.container(key="sys_generators"):
         if error:
             st.warning(error)
@@ -1029,26 +1219,22 @@ def _render_generator_models() -> None:
         if not data.get("editable"):
             st.caption(data.get("reason") or "Unit models cannot be changed for this network.")
         changed = data.get("changed") or {}
-        st.markdown(_GENERATORS_INTRO)
-        t_units, t_help = st.tabs(["Units", "What the columns mean"])
-        with t_help:
-            st.markdown(_GENERATORS_EXPLAINED)
-        with t_units:
-            units = {u["unit"]: u for u in data.get("units") or []}
-            groups = _gen_table.rows(list(units.values()), changed)
-            if not groups:
-                st.caption("This network has no generating units besides the external grid.")
-                return
-            editable = bool(data.get("editable"))
-            for group, group_rows in groups.items():
-                _render_unit_table(group, group_rows, editable)
-            if st.button("Reset all to as loaded", key="gen_reset", disabled=not changed):
-                _generators_request("post", {"reset": True})
-                st.rerun()
-            st.caption(_GENERATORS_WHEN)
-            editing = st.session_state.pop("_gen_editing", None)
-            if editing in units:
-                _edit_unit_dialog(units[editing])
+        units = {u["unit"]: u for u in data.get("units") or []}
+        groups = _gen_table.rows(list(units.values()), changed)
+        if not groups:
+            st.caption("This network has no generating units besides the external grid.")
+            return
+        editable = bool(data.get("editable"))
+        for group, group_rows in groups.items():
+            _render_unit_table(group, group_rows, editable)
+        c_rst, c_note = st.columns([0.24, 0.76], vertical_alignment="center")
+        if c_rst.button("Reset all to as loaded", key="gen_reset", disabled=not changed):
+            _generators_request("post", {"reset": True})
+            st.rerun()
+        c_note.caption("Applies from the next study on and kept across restarts; proposals are re-checked automatically.")
+        editing = st.session_state.pop("_gen_editing", None)
+        if editing in units:
+            _edit_unit_dialog(units[editing])
 
 
 

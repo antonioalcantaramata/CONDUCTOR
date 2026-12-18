@@ -34,12 +34,11 @@ Every start shows a launch screen in two columns.
   fuel cells and batteries, each typed by the network (so *System → CIM layer*
   shows every unit's source as stated). The feeder ends sag below 0.95 p.u. at
   the evening peaks. The what-if evaluation is written for it.
-- **Upload your own network** — a MATPOWER (`.m`), pandapower (`.json`,
-  `.xlsx`), UCTE (`.uct`) or CGMES (`.zip`) file, loaded at once with a
-  synthetic week of data; it becomes what *Resume* loads. Open on a first
-  visit, when there is nothing to resume yet. Your own data are uploaded
-  afterwards, with *Upload Data* in the header (see
-  [Data and the operating point](data-and-operating-point.md)).
+- **Upload your own network** — expandable directly in column 1 to upload a
+  MATPOWER (`.m`), pandapower (`.json`, `.xlsx`), UCTE (`.uct`) or CGMES
+  (`.zip`) file, loaded at once with a synthetic week of data; it becomes what
+  *Resume* loads. Your own data are uploaded afterwards, with *Upload Data* in
+  the header (see [Data and the operating point](data-and-operating-point.md)).
 
 When a session was saved for the network loaded, the launch screen also asks
 whether to **continue from it** — see
@@ -64,18 +63,20 @@ Click **Start CONDUCTOR**.
 
 - **Header:** *Upload Network*, *Upload Data* and *Info* (native dialogs for loading networks, measurements, forecasts, or advanced admittance tables).
 - **Sidebar:** **New conversation** and your saved **Conversations** (persisted
-  on disk per network, with automatic agent-suggested titles, rename and delete),
-  the **operating point** (which moment of the data the studies use; see
+  on disk per network, with automatic agent-suggested titles and hover
+  rename/delete), compact **Export** and **Context** menus, the collapsible
+  **Operating point** card (which moment of the data the studies use; see
   [Data and the operating point](data-and-operating-point.md)), your
-  **proposals**, **settings** (scenario, model, answer checks, advisor),
-  **example queries** and *Export session report*.
+  **proposals**, **settings** (scenario, model, answer checks, advisor), and
+  **example queries**.
 - **Tabs:**
-  - **Chat** — the conversation with CONDUCTOR, and the advisor panel on the
-    right;
-  - **System** — the network map and the model assumptions (generators, costs,
-    load power factor) and names; see [The System tab](system-tab.md);
-  - **Data** — the loaded measurements and forecasts, and the data-quality
-    report.
+  - **Chat** — starter chips on a fresh thread, the conversation with
+    CONDUCTOR, and the collapsible advisor panel on the right;
+  - **System** — **Network map**, **CIM layer**, **Model assumptions**
+    (generators, costs, load power factor), and **Names**; see
+    [The System tab](system-tab.md);
+  - **Data** — **Time series**, **Table** (with summary & CSV download), and
+    **Data quality** for the loaded measurements and forecasts.
 
 ## Your first questions
 

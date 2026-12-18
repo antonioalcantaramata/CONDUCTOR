@@ -52,7 +52,6 @@ from .state import (
     _use_context,
 )
 from .theme import (
-    _BRAND_CAPTION,
     _BRAND_NAME,
     _BRAND_TAGLINE,
     _ENV_PATH,
@@ -312,17 +311,12 @@ def _render_main_hero(compact: bool = False) -> None:
             f"""
             <div id="conductor-hero" class="{shell}">
                 <div class="conductor-brand">
-                    <img src="{logo_uri}" alt="{_BRAND_NAME} logo" style="width:150px;" />
+                    <img src="{logo_uri}" alt="{_BRAND_NAME} logo" style="width:68px;" />
                     <div class="conductor-brand-text">
                         <h1 class="conductor-brand-title">{_BRAND_NAME}</h1>
                         <p class="conductor-brand-tagline">{_BRAND_TAGLINE}</p>
                     </div>
                 </div>
-                <p class="conductor-brand-support">
-                    Ask about security, contingencies, risk, flexibility or hosting capacity — or try a change to
-                    the grid and compare it with today. CONDUCTOR runs the studies, and every figure comes from a solver
-                    and is traced; the advisor beside the conversation helps you think results through.
-                </p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1151,7 +1145,7 @@ def _render_scenario_picker(*, key: str, immediate: bool) -> None:
 
     def _caption(n: str) -> str:
         kept = _sys_table.kept_line(options[n].get("kept"))
-        return options[n]["description"] + (f"  \n🗂 {kept}." if kept else "")
+        return options[n]["description"] + (f"  \n**{kept}.**" if kept else "")
 
     # On the launch screen the options are short labels and the chosen one is described below them: the same
     # words, without four paragraphs to read before choosing. The sidebar keeps every description in view.
@@ -1160,7 +1154,7 @@ def _render_scenario_picker(*, key: str, immediate: bool) -> None:
              captions=None if compact else [_caption(n) for n in names], on_change=_on_change)
     chosen_now = st.session_state[widget]
     if compact and chosen_now in options:
-        with st.container(border=True, key="launch_scenario_card"):
+        with st.container(key="launch_scenario_card"):
             st.caption(_caption(chosen_now))
     if options.get(chosen_now, {}).get("kept"):
         with st.popover("Start fresh", icon=":material/restart_alt:", type="tertiary"):
@@ -1187,12 +1181,10 @@ def _render_launch_upload() -> None:
     once and becomes what Resume loads, so a first visit is not forced through
     a demo. The same upload as the header's Upload Network (same backend call
     and options); data are uploaded later, from the header."""
-    data = _fetch_scenarios() or {}
-    resume = next((o for o in data.get("options") or [] if o["name"] == "resume"), {})
     note = st.session_state.pop("_launch_upload_note", None)
     if note:
         st.success(note)
-    with st.expander("Upload your own network", icon=":material/upload:", expanded=not resume.get("available")):
+    with st.expander("Upload your own network", icon=":material/upload:", expanded=False):
         file = st.file_uploader(
             "Network file", type=_NETWORK_FORMATS, key="launch_net_file", label_visibility="collapsed",
             help="MATPOWER (.m), pandapower JSON or Excel (.json, .xlsx), UCTE (.uct), or CGMES (.zip: the CIM "
@@ -1351,51 +1343,49 @@ def _render_ready_to_start(provider: str) -> None:
 def render_launch_gate() -> None:
     """Show the launch screen on first load; stops execution until a backend is chosen."""
     if not st.session_state.get("_launched"):
-        _render_brand_block(_BRAND_NAME, _BRAND_TAGLINE, image_width=120)
-        st.caption(_BRAND_CAPTION)
-        # Side by side: what to load, and how to run the assistant — both on one
-        # screen, with Start at the end of the second.
-        _col_load, _col_model = st.columns(2, gap="large", border=True)
-        with _col_load:
-            st.markdown("### 1 · Choose what to load")
-            _render_scenario_picker(key="launch", immediate=True)
-            _render_launch_upload()
-            _render_context_choice("launch")
-            st.divider()
-            st.caption("Switch any time from **Settings → Scenario**. Your uploads, here or from the header "
-                       "(**Upload Network**, **Upload Data**), are what *Resume* loads; demos never replace them.")
-        with _col_model:
-            st.markdown("### 2 · Choose how to run the assistant")
-            # Tier, option and model, then everything worth knowing before Start —
-            # all from the provider catalog and live discovery (launch_ui.py).
-            _option = _lui.tier_picker("launch")
-            _model, _choices = _lui.model_picker(_option, "launch")
-            _usable = _lui.info_card(_option, _model, _choices)
-            _blocked = next((m.get("blocked") for m in _choices.get("models") or [] if m["id"] == _model), None)
-            _env = _lui.option_env(_option, _model)
-            if _option.id == "openai_paid":
-                _env["OPENAI_BASE_URL"] = _option["base_url"]
-            st.session_state._launch_option = _option.id
-            st.session_state._launch_env = _env
-            st.session_state._launch_blocked = (not _usable) or bool(_blocked) or \
-                (_option["discovery"] != "static" and not _model)
-            _picked = _option.provider
-            if _picked not in _lui.COMPAT and _model is not None and _provider_configured(_picked):
-                _lui.smoke_test_button(_option, _model, "launch")
-        # Start, under both choices: the columns hold only what to choose, and the last step is one place.
-        _, _col_start, _ = st.columns([1, 2, 1])
-        with _col_start:
-            if _picked in _lui.COMPAT and not _provider_configured(_picked):
-                _blocked_now = st.session_state._launch_blocked
-                if _lui.compat_form(_option, _model, "launch", _write_env, choices=_choices,
-                                    submit="Save key" if _blocked_now else "Save & Start"):
-                    if not _blocked_now:
-                        st.session_state._launched = True
-                    st.rerun()
-            elif _provider_configured(_picked):
-                _render_ready_to_start(_picked)
-            else:
-                _SETUP_RENDERERS[_picked]()
+        with st.container(key="launch_shell"):
+            with st.container(key="launch_hero"):
+                _render_brand_block(_BRAND_NAME, _BRAND_TAGLINE, image_width=64)
+            with st.container(key="launch_grid"):
+                _col_load, _col_model = st.columns(2, gap="large", border=True)
+                with _col_load:
+                    st.markdown("### 1 · Choose what to load")
+                    _render_scenario_picker(key="launch", immediate=True)
+                    _render_launch_upload()
+                    _render_context_choice("launch")
+                    st.caption("Switch any time from **Settings → Scenario**. Demos never replace your uploads.")
+                with _col_model:
+                    st.markdown("### 2 · Choose how to run the assistant")
+                    # Tier, option and model, then everything worth knowing before Start —
+                    # all from the provider catalog and live discovery (launch_ui.py).
+                    _option = _lui.tier_picker("launch")
+                    _model, _choices = _lui.model_picker(_option, "launch")
+                    _usable = _lui.info_card(_option, _model, _choices)
+                    _blocked = next((m.get("blocked") for m in _choices.get("models") or [] if m["id"] == _model), None)
+                    _env = _lui.option_env(_option, _model)
+                    if _option.id == "openai_paid":
+                        _env["OPENAI_BASE_URL"] = _option["base_url"]
+                    st.session_state._launch_option = _option.id
+                    st.session_state._launch_env = _env
+                    st.session_state._launch_blocked = (not _usable) or bool(_blocked) or \
+                        (_option["discovery"] != "static" and not _model)
+                    _picked = _option.provider
+                    if _picked not in _lui.COMPAT and _model is not None and _provider_configured(_picked):
+                        _lui.smoke_test_button(_option, _model, "launch")
+            # Start, under both choices: clean centred action area.
+            _, _col_start, _ = st.columns([0.8, 2.4, 0.8])
+            with _col_start, st.container(key="launch_cta"):
+                if _picked in _lui.COMPAT and not _provider_configured(_picked):
+                    _blocked_now = st.session_state._launch_blocked
+                    if _lui.compat_form(_option, _model, "launch", _write_env, choices=_choices,
+                                        submit="Save key" if _blocked_now else "Save & Start"):
+                        if not _blocked_now:
+                            st.session_state._launched = True
+                        st.rerun()
+                elif _provider_configured(_picked):
+                    _render_ready_to_start(_picked)
+                else:
+                    _SETUP_RENDERERS[_picked]()
 
         st.stop()  # Do not render the rest of the app until a backend is chosen
 

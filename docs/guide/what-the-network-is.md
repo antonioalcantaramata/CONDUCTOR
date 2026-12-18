@@ -13,7 +13,7 @@ models, and records **how each fact is known**. This description is the **CIM
 layer**. The agent answers from it, the studies read it (a solar scenario
 changes exactly the units the layer says are solar), and every answer is
 checked against it. You see it, and correct it, under
-**System → 🧭 CIM layer**.
+**System → CIM layer**.
 
 ## How each fact is known
 
@@ -50,18 +50,18 @@ assumption such as the load power factor, or **solved** by the power flow.
 | Part | What it shows |
 | --- | --- |
 | **Headline** | The network at a glance: its voltage levels, its substations, how many units have a known source and loads a known category, and where the external grid connects |
-| **Picture** | Units by energy source, or loads by category, by voltage level and substation. A lighter shade: named or inferred, not stated. Grey: unknown |
-| **Tabs** | Units, loads, lines, transformers, buses, switches, feeders, shunts, and **Data** (where each value comes from), with how each fact is known |
-| **Look around an element** | Pick a bus, line, transformer, unit, load or substation: where it sits, how it is supplied, and what would lose supply without it |
-| **Export as CIM…** | The whole layer as CIM RDF/XML or JSON-LD, for other CIM tools |
+| **Overview** | Sunburst of units by energy source, loads by category, or the CIM model, by voltage level and substation, beside a legend and external-grid card. Lighter shade: named or inferred; grey: unknown |
+| **Look around** | Pick a bus, line, transformer, unit, load or substation: where it sits, how it is supplied, and what would lose supply without it |
+| **Element tabs** | Units, loads, lines, transformers, buses, switches, feeders, shunts, and **Data** (where each value comes from), with how each fact is known |
+| **Export** popover | **Prepare CIM export…** (CIM RDF/XML, JSON-LD, CGMES package), **As CGMES** round-trip check, and proposal CIM difference |
 
 ### Correcting a fact
 
-In the **Units** or **Loads** tab, **Edit** on a row opens *Set what it is*:
-choose the unit's energy source or the load's category and **Apply**. Your
-setting is marked *declared*, overrides what a name suggests, and every later
-study uses it. **Forget** goes back to what the network says; **Forget
-everything I set** undoes all of them.
+In the **Units** or **Loads** tab, click the pencil icon on hover on any row to
+open *Set what it is*: choose the unit's energy source or the load's category
+and **Apply**. Your setting is marked *declared*, overrides what a name
+suggests, and every later study uses it. **Forget** goes back to what the
+network says; **Forget declared facts** undoes all of them.
 
 You can do the same in the chat: *"Fuel cell 1 has been replaced by a wind
 turbine."* CONDUCTOR records it and says so. Declarations are kept for that

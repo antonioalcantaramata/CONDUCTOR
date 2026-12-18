@@ -203,12 +203,12 @@ def _render_operating_point() -> None:
                   help=f"Forward {res}", on_click=_op_step, args=(key, ticks, 1))
 
     st.markdown(_coverage_strip(timeline, value, mode), unsafe_allow_html=True)
-    caption = _OP_CAPTIONS[mode]
     if not timeline.measured:
-        caption = "No measurements loaded — the simulation clock is unavailable."
+        st.caption("No measurements loaded — the simulation clock is unavailable.")
     elif mode == _tl.FORECAST and timeline.clock:
-        caption = f"Query-only — the simulation clock stays at {timeline.clock[5:16]}."
-    st.caption(caption)
+        st.caption(f"Query-only — the simulation clock stays at {timeline.clock[5:16]}.")
+    elif mode != _tl.MEASURED:
+        st.caption(_OP_CAPTIONS[mode])
 
     # Measured data moves the backend clock; a forecast cannot hold it.
     if follows_clock and value in timeline.measured and value != timeline.clock:
@@ -233,8 +233,11 @@ def _render_proposals() -> None:
     if error:
         st.warning(error)
     if not proposals:
-        st.caption("None yet. Ask, for example: *What if we connect a 50 MW data centre at "
-                   "Bus 9?* The loaded network is never modified.")
+        st.markdown(
+            "<div class='conductor-empty-hint' title='Ask e.g.: What if we connect a 50 MW data centre "
+            "at Bus 9? The loaded network is never modified.'>None yet — ask a what-if question to test one.</div>",
+            unsafe_allow_html=True,
+        )
         return
     for prop in proposals:
         pid = prop["id"]
@@ -442,9 +445,6 @@ def _render_conversations() -> None:
 def render_sidebar():
     """Render the left sidebar and return `(export_slot, context_slot)`."""
     with st.sidebar:
-        _update_notice = _update_check.message(_update_status())
-        if _update_notice:
-            st.info(_update_notice, icon=":material/system_update:")
         # The brand is already in the page header and the hero; a third copy here
         # pushed the controls an operator uses — the clock first — below the fold.
         # The most used action first.
@@ -453,13 +453,18 @@ def render_sidebar():
             _reset_conversation_state()
             st.rerun()
         _render_conversations()
-        # Filled once everything it uses is defined (below the conversation).
-        _export_slot = st.container()
-        # Filled once everything it uses is defined (below the conversation).
-        _context_slot = st.container()
+        # Compact 2-column row for Export + Context (filled once conversation renders).
+        with st.container(key="sb_session_tools"):
+            _export_slot, _context_slot = st.columns(2, gap="small")
 
-        st.markdown("<div class='conductor-sidebar-label'>Operating point</div>", unsafe_allow_html=True)
-        with st.container(border=True, key="op_card"):
+        _op_ts = st.session_state.get("op_time") or st.session_state.get("current_ts") or ""
+        if st.session_state.get("op_nominal"):
+            _op_label = "Operating point · Nominal"
+        elif len(str(_op_ts)) >= 16:
+            _op_label = f"Operating point · {str(_op_ts)[5:16]}"
+        else:
+            _op_label = "Operating point"
+        with st.expander(_op_label, expanded=True, icon=":material/schedule:", key="op_card"):
             _render_operating_point()
 
         st.markdown("<div class='conductor-sidebar-label'>Proposals</div>", unsafe_allow_html=True)
@@ -639,7 +644,7 @@ def render_sidebar():
         st.markdown("<div class='conductor-sidebar-label'>Prompt Starters</div>", unsafe_allow_html=True)
 
         # ── Example queries ──────────────────────────────────────────────────
-        with st.expander("Example queries", expanded=True, icon=":material/lightbulb:"):
+        with st.expander("Example queries", expanded=False, icon=":material/lightbulb:"):
             st.caption("Click to drop into CONDUCTOR's chat box — edit if you like, then press Run.")
             examples = st.container(key="examples_list")
             _for_scenario = SCENARIO_QUERIES.get((_scn or {}).get("current") or "", [])
@@ -659,6 +664,12 @@ def render_sidebar():
                     # Copy into the input box (applied before the widget renders below);
                     # do NOT auto-run — the user sends it themselves.
                     st.session_state._box_pending = query
+
+        _update_notice = _update_check.message(_update_status())
+        if _update_notice:
+            with st.container(key="sb_update"):
+                with st.expander("Update available", icon=":material/system_update:"):
+                    st.caption(_update_notice)
 
     # ---------------------------------------------------------------------------
 

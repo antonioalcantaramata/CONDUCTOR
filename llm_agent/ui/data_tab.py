@@ -45,7 +45,20 @@ def _fetch_quality(signature: str) -> dict | None:
         return None
 
 
-_QUALITY_ICONS = {"error": "⛔", "warning": "⚠️", "info": "ℹ️"}
+_QUALITY_BADGES = {
+    "error": ("issue", "dq-err"),
+    "warning": ("check", "dq-warn"),
+    "info": ("note", "dq-info"),
+}
+
+
+def _quality_worst(reports: dict) -> str:
+    shown = [reports.get(k) for k in ("measurements", "forecasts") if reports.get(k)]
+    return min(
+        (f["level"] for r in shown for f in r.get("findings") or []),
+        key=["error", "warning", "info"].index,
+        default="info",
+    )
 
 
 def _follow_measured(subs: tuple) -> None:
@@ -61,32 +74,49 @@ def _follow_measured(subs: tuple) -> None:
     _fetch_quality.clear()
 
 
-def _render_data_quality(signature: str) -> None:
+def _render_data_quality(signature: str, reports: dict | None = None) -> None:
     """What the loaded data look like — reactive columns, coverage, anything
     implausible. Nothing here changes the data."""
-    reports = _fetch_quality(signature) or {}
+    reports = reports if reports is not None else (_fetch_quality(signature) or {})
     shown = [(label, reports.get(key)) for label, key in (("Measured", "measurements"), ("Forecast", "forecasts"))
              if reports.get(key)]
     if not shown:
+        st.caption("No data quality report available.")
         return
-    worst = min((f["level"] for _, r in shown for f in r.get("findings") or []),
-                key=["error", "warning", "info"].index, default="info")
-    title = "Data quality" + {"error": " · problems found", "warning": " · check"}.get(worst, "")
     note = st.session_state.pop("_dq_note", None)
-    with st.expander(title, icon=":material/fact_check:", expanded=worst == "error" or bool(note),
-                     key="dv_quality"):
-        if note:
-            st.info(note)
-        for label, report in shown:
-            st.markdown(f"**{label}** — {report.get('summary', '')}")
-            for f in report.get("findings") or []:
-                st.markdown(f"{_QUALITY_ICONS.get(f['level'], '')} {f['message']}".replace("$", "\\$"))
+    if note:
+        st.info(note, icon=":material/check_circle:")
+    cols = st.columns(len(shown), gap="medium")
+    for col, (label, report) in zip(cols, shown):
+        with col, st.container(border=True, key=f"dq_card_{label.lower()}"):
+            summary = str(report.get("summary") or "ok")
+            st.markdown(
+                f"<div class='dq-head'><span class='dq-title'>{html.escape(label)}</span>"
+                f"<span class='dq-summary'>{html.escape(summary)}</span></div>",
+                unsafe_allow_html=True,
+            )
+            findings = report.get("findings") or []
+            if not findings:
+                st.markdown("<div class='dq-row'><span class='dq-pill dq-ok'>ok</span>"
+                            "<span class='dq-msg'>No issues found.</span></div>", unsafe_allow_html=True)
+            for f in findings:
+                pill_text, pill_cls = _QUALITY_BADGES.get(f["level"], ("note", "dq-info"))
+                msg = html.escape(str(f.get("message") or ""))
+                st.markdown(
+                    f"<div class='dq-row'><span class='dq-pill {pill_cls}'>{pill_text}</span>"
+                    f"<span class='dq-msg'>{msg}</span></div>",
+                    unsafe_allow_html=True,
+                )
                 if f["code"] == "reactive_at_voltage_units" and label == "Measured":
-                    st.button("Switch these units to follow the data (fixed Q)", key="dq_follow",
-                              icon=":material/sync_alt:",
-                              help="They then take the measured reactive generation at every tick that has it; "
-                                   "the substation's median applies where it is missing. Undo in the System tab.",
-                              on_click=_follow_measured, args=(tuple(f.get("substations") or ()),))
+                    st.button(
+                        "Switch these units to follow the data (fixed Q)",
+                        key="dq_follow",
+                        icon=":material/sync_alt:",
+                        help="They then take the measured reactive generation at every tick that has it; "
+                             "the substation's median applies where it is missing. Undo in the System tab.",
+                        on_click=_follow_measured,
+                        args=(tuple(f.get("substations") or ()),),
+                    )
 
 
 # ---------------------------------------------------------------------------
@@ -231,40 +261,51 @@ def _synthetic_dialog(data: dict, signature: str) -> None:
 
 
 def _render_synthetic_panel(signature: str) -> None:
-    """One line on how the data in use were made, with the way to change it."""
+    """Compact header matching System: data source + right-aligned Change/Generate pill."""
     data = _api_request("get", "/api/data/synthetic", error_key="_syn_panel_error")
     st.session_state.pop("_syn_panel_error", None)
     if not data or not data.get("available"):
         return
     note = st.session_state.pop("_syn_note", None)
     in_use = data.get("in_use")
-    with st.container(border=True, key="syn_panel"):
-        c_text, c_button = st.columns([5, 1.2], vertical_alignment="center")
-        with c_text:
+    with st.container(key="dv_header_row"):
+        c_title, c_btn = st.columns([0.80, 0.20], vertical_alignment="center")
+        with c_title:
             if in_use:
-                st.markdown("**Synthetic data** · " + ("your settings" if data.get("custom")
-                                                       else "the network's defaults"))
-                st.caption(_syn_view.sentence(data.get("summary")))
+                subtitle = "your settings" if data.get("custom") else "the network's defaults"
+                st.markdown(f"**Synthetic data** · {subtitle}")
             else:
                 demo = data.get("measurements_source") == "demo"
                 st.markdown("**Measured data in use** · " + ("the demo's own" if demo else "uploaded"))
-                st.caption("You can generate synthetic data from the network's own loads and units instead.")
-        c_button.button("Change…" if in_use else "Generate…", icon=":material/tune:", width="stretch",
-                        key="syn_open", disabled=_ui_busy(),
-                        on_click=lambda: st.session_state.update(_syn_open=True))
-        stale = _syn_view.stale_line(data.get("stale") or [])
-        if stale:
-            c_warn, c_again = st.columns([5, 1.2], vertical_alignment="center")
-            c_warn.warning(stale, icon=":material/sync_problem:")
-            if c_again.button("Generate again", key="syn_again", width="stretch", disabled=_ui_busy()):
-                with st.spinner("Generating the data again…"):
-                    _generate_synthetic_data({"settings": {}})
-                st.rerun()
-        error = st.session_state.pop("_syn_error", None)
-        if error:
-            st.warning(error)
-        if note:
-            st.success(note, icon=":material/check_circle:")
+        with c_btn, st.container(horizontal=True, horizontal_alignment="right", key="dv_syn_btn"):
+            st.button(
+                "Change…" if in_use else "Generate…",
+                icon=":material/tune:",
+                width="content",
+                key="syn_open",
+                disabled=_ui_busy(),
+                on_click=lambda: st.session_state.update(_syn_open=True),
+            )
+    desc = (
+        _syn_view.sentence(data.get("summary"))
+        if in_use
+        else "You can generate synthetic data from the network's own loads and units instead."
+    )
+    if desc:
+        st.markdown(f"<div class='conductor-pane-desc'>{html.escape(desc)}</div>", unsafe_allow_html=True)
+    stale = _syn_view.stale_line(data.get("stale") or [])
+    if stale:
+        c_warn, c_again = st.columns([5, 1.2], vertical_alignment="center")
+        c_warn.warning(stale, icon=":material/sync_problem:")
+        if c_again.button("Generate again", key="syn_again", width="stretch", disabled=_ui_busy()):
+            with st.spinner("Generating the data again…"):
+                _generate_synthetic_data({"settings": {}})
+            st.rerun()
+    error = st.session_state.pop("_syn_error", None)
+    if error:
+        st.warning(error)
+    if note:
+        st.success(note, icon=":material/check_circle:")
     if st.session_state.pop("_syn_open", False):
         _seed_synthetic_widgets(data["settings"])
         st.session_state.pop("syn_replace", None)
@@ -287,30 +328,57 @@ def _render_data_view() -> None:
         len(timeline.forecast), timeline.forecast[:1], timeline.forecast[-1:]))
     _render_synthetic_panel(signature)
 
+    quality_reports = _fetch_quality(signature) or {}
+    worst_q = _quality_worst(quality_reports)
+    quality_label = "Data quality" + {"error": " · issues", "warning": " · check"}.get(worst_q, "")
+
+    st.session_state.setdefault("dv_pane", "series")
+    pane = st.segmented_control(
+        "Data view",
+        ["series", "table", "quality"],
+        key="dv_pane",
+        label_visibility="collapsed",
+        format_func={"series": "Time series", "table": "Table", "quality": quality_label}.get,
+        selection_mode="single",
+    ) or "series"
+
+    if pane == "quality":
+        _render_data_quality(signature, quality_reports)
+        return
+
     datasets = [d for d, ticks in (("Measured", timeline.measured), ("Forecast", timeline.forecast)) if ticks]
     if len(datasets) == 2:
         datasets.append("Both")
     base = _fetch_series(signature, "measurements" if timeline.measured else "forecasts", ())
     names = (base or {}).get("available_substations") or []
 
-    c_ds, c_items, c_qty = st.columns([2, 4, 3])
-    choice = c_ds.radio("Dataset", datasets, index=len(datasets) - 1, horizontal=True, key="dv_dataset")
-    renamed = (base or {}).get("renamed") or {}
-    picked = c_items.multiselect("Substations", names, key="dv_items", placeholder="System total",
-                                 format_func=lambda n: _dv.label(n, renamed),
-                                 help="Leave empty for the system total. A renamed bus shows its name now, "
-                                      "with the name its data are filed under.")
-    offered = _dv.quantities(base)
-    # Session state carries the value (and its fallback): the widgets take no default of their own, or Streamlit
-    # warns that both set it.
-    if st.session_state.get("dv_quantity") not in offered:
-        st.session_state.dv_quantity = "consumption"
-    if len(offered) > len(_dv.QUANTITIES):
-        # With reactive power there are five: a dropdown fits where buttons overflow.
-        quantity = c_qty.selectbox("Quantity", list(offered), format_func=offered.get, key="dv_quantity")
-    else:
-        quantity = c_qty.segmented_control("Quantity", list(offered), format_func=offered.get,
-                                           required=True, key="dv_quantity")
+    with st.container(key="dv_controls"):
+        c_ds, c_items, c_qty = st.columns([2.3, 3.9, 2.8], vertical_alignment="top", gap="medium")
+        if st.session_state.get("dv_dataset") not in datasets:
+            st.session_state.dv_dataset = datasets[-1]
+        choice = c_ds.segmented_control(
+            "Dataset", datasets, key="dv_dataset", required=True, width="stretch",
+        )
+        renamed = (base or {}).get("renamed") or {}
+        picked = c_items.multiselect(
+            "Substations",
+            names,
+            key="dv_items",
+            placeholder="System total",
+            format_func=lambda n: _dv.label(n, renamed),
+            help="Leave empty for the system total. A renamed bus shows its name now, "
+                 "with the name its data are filed under.",
+        )
+        offered = _dv.quantities(base)
+        if st.session_state.get("dv_quantity") not in offered:
+            st.session_state.dv_quantity = "consumption"
+        if len(offered) > len(_dv.QUANTITIES):
+            quantity = c_qty.selectbox("Quantity", list(offered), format_func=offered.get, key="dv_quantity")
+        else:
+            quantity = c_qty.segmented_control(
+                "Quantity", list(offered), format_func=offered.get,
+                required=True, key="dv_quantity", width="stretch",
+            )
     items = list(picked) or [_dv.TOTAL]
 
     subs = tuple(sorted(picked))
@@ -320,46 +388,114 @@ def _render_data_view() -> None:
         "forecast": (_fetch_series(signature, "forecasts", subs)
                      if choice in ("Forecast", "Both") and timeline.forecast else None),
     }
-    view = st.session_state.get("op_view") or {}
-    st.plotly_chart(_polish(_dv.figure(series, items, quantity, marker=view.get("ts"), renamed=renamed)),
-                    width="stretch", theme=None, key="dv_chart")
 
-    facts = []
-    for label, payload, ticks in (("Measured", series["measured"], timeline.measured),
-                                  ("Forecast", series["forecast"], timeline.forecast)):
-        if payload:
-            res = _tl.resolution(ticks) or "—"
-            facts.append(f"**{label}** {ticks[0][:16]} → {ticks[-1][:16]} · {len(ticks)} ticks · "
-                         f"{res} · {payload.get('source') or '—'}"
-                         + (f" · shown every {payload['stride']}th tick" if payload.get("stride", 1) > 1 else ""))
-    st.caption("  \n".join(facts))
-
-    if choice == "Both":
-        for item in items:
-            err = _dv.forecast_error(series["measured"], series["forecast"], item, quantity)
-            if err:
-                st.caption(
-                    f"Forecast error, {_dv.label(item, renamed)}, {_dv.QUANTITIES[quantity].lower()}, over the {err['n']} "
-                    f"shared ticks ({err['first'][5:16]} → {err['last'][5:16]}): "
-                    f"bias {err['bias']:+.2f} MW · MAE {err['mae']:.2f} MW"
-                    + (f" · MAPE {err['mape_pct']:.1f} %" if err["mape_pct"] is not None else ""))
-
-    _render_data_quality(signature)
-
-    with st.expander("Table", icon=":material/table:"):
+    if pane == "table":
         columns = {}
+        unit = _dv.unit(quantity)
+        single_item = len(items) == 1
         for dataset, payload in series.items():
             for item in items:
                 ys = _dv.values(payload, item, quantity)
                 if ys:
-                    columns[f"{_dv.label(item, renamed)} — {dataset} (MW)"] = pd.Series(
-                        ys, index=payload["timestamps"])
-        if columns:
-            frame = pd.DataFrame(columns)
-            frame.index.name = "timestamp"
-            st.dataframe(frame, width="stretch", height=360)
-        else:
+                    col_name = (
+                        f"{dataset.capitalize()} ({unit})"
+                        if single_item
+                        else f"{_dv.label(item, renamed)} · {dataset} ({unit})"
+                    )
+                    columns[col_name] = pd.Series(ys, index=payload["timestamps"])
+        if not columns:
             st.caption("Nothing to show for this selection.")
+            return
+        frame = pd.DataFrame(columns)
+        frame.index = [str(ts)[:16] for ts in frame.index]
+        frame.index.name = "Timestamp"
+        col_cfg = {
+            "_index": st.column_config.TextColumn("Timestamp", width="medium"),
+            **{
+                col: st.column_config.NumberColumn(col, format="%.2f", width="small")
+                for col in frame.columns
+            },
+        }
+        narrow_table = len(frame.columns) <= 3
+        if narrow_table:
+            c_tbl, c_sum = st.columns([0.62, 0.38], gap="large")
+            with c_tbl:
+                st.dataframe(frame, width="stretch", height=420, column_config=col_cfg)
+            with c_sum, st.container(border=True, key="dv_table_summary"):
+                title_sub = _dv.label(items[0], renamed) if single_item else f"{len(items)} substations"
+                st.markdown(
+                    f"<div class='dq-head'><span class='dq-title'>Summary</span>"
+                    f"<span class='dq-summary'>{html.escape(title_sub)} · {len(frame):,} rows</span></div>",
+                    unsafe_allow_html=True,
+                )
+                for col_name in frame.columns:
+                    s = frame[col_name].dropna()
+                    if s.empty:
+                        continue
+                    st.markdown(
+                        f"<div class='dv-stat-block'>"
+                        f"<div class='sem-label'>{html.escape(col_name)}</div>"
+                        f"<div class='dv-stat-row'>"
+                        f"<span><b>Min</b> {s.min():.2f}</span>"
+                        f"<span><b>Mean</b> {s.mean():.2f}</span>"
+                        f"<span><b>Max</b> {s.max():.2f}</span>"
+                        f"</div>"
+                        f"<div class='sem-how'>{len(s):,} non-empty ticks</div>"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+                st.download_button(
+                    "Download CSV",
+                    data=frame.to_csv().encode("utf-8"),
+                    file_name=f"conductor_{quantity}.csv",
+                    mime="text/csv",
+                    icon=":material/download:",
+                    key="dv_table_csv",
+                    width="stretch",
+                )
+        else:
+            st.dataframe(frame, width="stretch", height=440, column_config=col_cfg)
+        return
+
+    view = st.session_state.get("op_view") or {}
+    st.plotly_chart(_polish(_dv.figure(series, items, quantity, marker=view.get("ts"), renamed=renamed)),
+                    width="stretch", theme=None, key="dv_chart")
+
+    cards: list[tuple[str, str, str]] = []
+    for label, payload, ticks in (("Measured", series["measured"], timeline.measured),
+                                  ("Forecast", series["forecast"], timeline.forecast)):
+        if payload:
+            res = _tl.resolution(ticks) or "—"
+            span = f"{ticks[0][5:16]} → {ticks[-1][5:16]}"
+            detail = (
+                f"{len(ticks):,} ticks · {res} · {payload.get('source') or '—'}"
+                + (f" · every {payload['stride']}th" if payload.get("stride", 1) > 1 else "")
+            )
+            cards.append((label, span, detail))
+    if choice == "Both":
+        for item in items:
+            err = _dv.forecast_error(series["measured"], series["forecast"], item, quantity)
+            if err:
+                headline_val = (
+                    f"MAPE {err['mape_pct']:.1f} %"
+                    if err["mape_pct"] is not None
+                    else f"MAE {err['mae']:.2f} {_dv.unit(quantity)}"
+                )
+                prefix = f"{_dv.label(item, renamed)} · " if len(items) > 1 else ""
+                detail = (
+                    f"{prefix}bias {err['bias']:+.2f} {_dv.unit(quantity)} · "
+                    f"MAE {err['mae']:.2f} {_dv.unit(quantity)} · {err['n']} overlap ticks"
+                )
+                cards.append(("Forecast error", headline_val, detail))
+    if cards:
+        with st.container(key="dv_meta_cards"):
+            for col, (lbl, val, detail) in zip(st.columns(len(cards), gap="small"), cards):
+                col.markdown(
+                    f"<div class='sem-label'>{html.escape(lbl)}</div>"
+                    f"<div class='dv-meta-val'>{html.escape(val)}</div>"
+                    f"<div class='sem-how'>{html.escape(detail)}</div>",
+                    unsafe_allow_html=True,
+                )
 
 
 

@@ -265,7 +265,7 @@ def headline(semantics: dict) -> list[tuple[str, str, str]]:
          "not stated" if semantics.get("per_unit_case") or not levels else " · ".join(f"{v:g} kV" for v in levels),
          "the case gives per-unit placeholders" if semantics.get("per_unit_case") else "stated by the network"),
         ("Substations", str(subs.get("count", "—")),
-         "inferred: buses joined by transformers or couplers" if subs.get("basis") == "inferred"
+         "inferred from topology" if subs.get("basis") == "inferred"
          else BASIS_LABELS.get(subs.get("basis"), "").lower() + " by the network"),
         ("Units with a known source", f"{len(known)} of {len(units)}",
          ", ".join(f"{len(v)} {label(k)}" for k, v in sorted((semantics.get("units_by_source") or {}).items()))
@@ -321,7 +321,7 @@ def figure(semantics: dict, kind: str = "units"):
         marker={"colors": h["colours"], "line": {"color": "white", "width": 2}},
         hovertext=h["hovers"], hoverinfo="text", insidetextorientation="radial", maxdepth=3,
         textfont={"color": _C.INK, "size": 12}))
-    fig.update_layout(margin={"t": 16, "b": 16, "l": 16, "r": 16}, height=460, paper_bgcolor="white",
+    fig.update_layout(margin={"t": 12, "b": 12, "l": 12, "r": 12}, height=390, paper_bgcolor="white",
                       font={"family": "Inter, system-ui, sans-serif"},
                       hoverlabel={"bgcolor": "white", "bordercolor": "#D5DAE3"})
     return fig

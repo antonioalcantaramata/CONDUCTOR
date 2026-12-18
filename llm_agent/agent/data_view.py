@@ -163,11 +163,15 @@ def figure(series: dict[str, dict | None], items: list[str], quantity: str,
         fig.add_annotation(x=marker, y=1, yref="paper", text="operating point", showarrow=False,
                            xanchor="right", yanchor="bottom", font={"size": 11, "color": _C.INK})
 
+    max_name = max((len(str(t.name or "")) for t in fig.data if getattr(t, "showlegend", True) is not False), default=18)
     fig.update_layout(
-        **{**CHART_THEME, "margin": {"l": 60, "r": 20, "t": 40, "b": 50}},
-        height=420,
+        **{**CHART_THEME, "margin": {"l": 56, "r": 20, "t": 62, "b": 42}},
+        height=425,
         yaxis_title=f"{QUANTITIES.get(quantity) or REACTIVE.get(quantity, quantity)} ({unit(quantity)})",
-        legend={"orientation": "h", "y": -0.18, "x": 0},
+        legend={"orientation": "h", "y": 1.11, "yanchor": "bottom", "x": 0.0, "xanchor": "left",
+                "entrywidth": max(150, min(260, max_name * 8 + 44)), "entrywidthmode": "pixels",
+                "bgcolor": "rgba(255,255,255,0)",
+                "font": {"family": "Helvetica Neue, Arial, sans-serif", "size": 11}},
         hovermode="x unified",
     )
     return fig

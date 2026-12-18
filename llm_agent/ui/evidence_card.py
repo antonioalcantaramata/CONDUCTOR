@@ -59,6 +59,20 @@ def _polish(fig):
             fig.update_layout(legend={"orientation": "h", "yanchor": "top", "y": -0.42,
                                       "xanchor": "left", "x": 0, "font": {"size": 11}},
                               margin={"b": 130})
+        # Horizontal legends with custom webfonts can mis-measure text widths in Plotly
+        # and overlap/clip labels unless synchronous font metrics + pixel entrywidth are set.
+        legend_now = fig.layout.legend
+        if legend_now and legend_now.orientation == "h":
+            names = [
+                len(str(t.name or ""))
+                for t in (fig.data or ())
+                if getattr(t, "showlegend", True) is not False and getattr(t, "name", None)
+            ]
+            patch: dict = {"font": {"family": "Helvetica Neue, Arial, sans-serif", "size": 11}}
+            if names and legend_now.entrywidth is None:
+                patch["entrywidth"] = max(150, min(260, max(names) * 8 + 44))
+                patch["entrywidthmode"] = "pixels"
+            fig.update_layout(legend=patch)
     except Exception:  # noqa: BLE001 — polish must never cost a chart
         pass
     try:
@@ -922,6 +936,26 @@ def _render_evidence(msg: dict, key: str) -> None:
     if not ((ledger is not None and ledger.claims) or judged or has_trace or rc_pending):
         return
     concerns = tuple(trace.concerns) if has_trace else ()
+    has_claims = ledger is not None and bool(ledger.claims)
+    # Clarifying / metadata-only turns without graded claims, reading checks, or concerns:
+    # render a single borderless collapsible line instead of an empty double-bordered card.
+    if not has_claims and not judged and not concerns and not rc_pending:
+        with st.container(key=f"evcompact_{key}"):
+            with st.expander(_ev_details_label(trace if has_trace else None, ledger), icon=":material/fact_check:"):
+                tabs = []
+                if has_trace:
+                    tabs.append(("How it ran", lambda: _ev_steps_html(trace)))
+                limits = list(trace.limits) if has_trace else []
+                if limits:
+                    tabs.append(("Limits", lambda: "<ul class='ev-limits'>"
+                                 + "".join(f"<li>{html.escape(item)}</li>" for item in limits) + "</ul>"))
+                if len(tabs) == 1:
+                    st.markdown(tabs[0][1](), unsafe_allow_html=True)
+                elif tabs:
+                    for (_name, body), tab in zip(tabs, st.tabs([name for name, _ in tabs])):
+                        with tab:
+                            st.markdown(body(), unsafe_allow_html=True)
+        return
     with st.container(key=f"evcard_{key}"):
         chips = ""
         if ledger is not None:

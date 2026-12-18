@@ -151,67 +151,70 @@ def _tailored_session_report() -> dict:
 def _render_export_menu() -> None:
     """Two reports: the raw record, and the one the model writes from it."""
     empty = not st.session_state.messages
-    with st.popover("Export session report", icon=":material/download:", width="stretch", disabled=empty):
-        st.markdown("**Raw** — the complete record")
-        st.caption("Every question and answer as given, with its charts and evidence, and the scenario, "
-                   "assumptions and proposals. One HTML file that opens offline.")
-        st.download_button(
-            "Download the raw report", icon=":material/download:", width="stretch", key="export_report",
-            data=functools.partial(_session_report, list(st.session_state.messages), _active_model_label()),
-            file_name=f"conductor_session_{datetime.now():%Y%m%d_%H%M}.html", mime="text/html",
-            on_click="ignore", disabled=empty)
-        st.divider()
-        st.markdown("**Tailored by the model** — for readers who were not there")
-        st.caption("A summary, the context, the findings by theme, the decisions and the open questions, each "
-                   "citing its turn; the session's own charts; every figure checked against the results. "
-                   "One model call.")
-        if st.button("Write it", key="export_tailored", type="primary", width="stretch",
-                     disabled=empty or _ui_busy()):
-            with st.spinner("The model is writing the report…"):
-                st.session_state._tailored_report = _tailored_session_report()
-        done = st.session_state.get("_tailored_report")
-        if done and done.get("error"):
-            st.caption(f"⚠️ {done['error']}")
-        elif done:
-            st.download_button("Download the tailored report", data=done["bytes"], icon=":material/download:",
-                               file_name=done["file_name"], mime="text/html", key="export_tailored_download",
-                               width="stretch", on_click="ignore")
-            if done.get("unverified"):
-                st.caption("⚠️ Figures not found in the session's results (flagged in the report too): "
-                           + ", ".join(done["unverified"]))
+    with st.popover("Export", icon=":material/download:", width="stretch", disabled=empty,
+                    help="Export session report (HTML)"):
+        with st.container(key="sb_pop_export"):
+            st.markdown("**Raw** — the complete record")
+            st.caption("Every question and answer as given, with its charts and evidence, and the scenario, "
+                       "assumptions and proposals. One HTML file that opens offline.")
+            st.download_button(
+                "Download the raw report", icon=":material/download:", width="stretch", key="export_report",
+                data=functools.partial(_session_report, list(st.session_state.messages), _active_model_label()),
+                file_name=f"conductor_session_{datetime.now():%Y%m%d_%H%M}.html", mime="text/html",
+                on_click="ignore", disabled=empty)
+            st.divider()
+            st.markdown("**Tailored by the model** — for readers who were not there")
+            st.caption("A summary, the context, the findings by theme, the decisions and the open questions, each "
+                       "citing its turn; the session's own charts; every figure checked against the results. "
+                       "One model call.")
+            if st.button("Write it", key="export_tailored", type="primary", width="stretch",
+                         disabled=empty or _ui_busy()):
+                with st.spinner("The model is writing the report…"):
+                    st.session_state._tailored_report = _tailored_session_report()
+            done = st.session_state.get("_tailored_report")
+            if done and done.get("error"):
+                st.caption(f"⚠️ {done['error']}")
+            elif done:
+                st.download_button("Download the tailored report", data=done["bytes"], icon=":material/download:",
+                                   file_name=done["file_name"], mime="text/html", key="export_tailored_download",
+                                   width="stretch", on_click="ignore")
+                if done.get("unverified"):
+                    st.caption("⚠️ Figures not found in the session's results (flagged in the report too): "
+                               + ", ".join(done["unverified"]))
 
 
 def _render_session_context_menu() -> None:
     """The sidebar entry: save this session; continue from an earlier one."""
     in_use = _context_in_use()
-    with st.popover("Session context" + (" · in use" if in_use else ""), icon=":material/history_edu:",
-                    width="stretch"):
-        st.markdown("**Save this session**")
-        st.caption("A Markdown file of what this session asked, found and decided, kept for this network: "
-                   "the next start asks whether to continue from it.")
-        with_summary = st.toggle("Add a summary by the model (one model call)", value=True, key="ctx_summary",
-                                 disabled=not st.session_state.messages)
-        if st.button("Save", key="ctx_save", type="primary", width="stretch",
-                     disabled=not st.session_state.messages or _ui_busy()):
-            with st.spinner("Writing the session context…"):
-                st.session_state._context_saved = _build_session_context(with_summary)
-        done = st.session_state.get("_context_saved")
-        if done:
-            st.download_button("Download the file", data=done["text"].encode("utf-8"), icon=":material/download:",
-                               file_name=done["file_name"], mime="text/markdown", key="ctx_download",
-                               width="stretch", on_click="ignore")
-            st.caption(f"Saved for this network · {done['label']}.")
-            if done.get("error"):
-                st.caption(f"⚠️ {done['error']} The file has the record without a summary.")
-            if done.get("unverified"):
-                st.caption("⚠️ The summary has figures not found in this session's results: "
-                           + ", ".join(done["unverified"]))
-        st.divider()
-        st.markdown("**Continue from an earlier session**")
-        _render_context_choice("sidebar")
-        if in_use is not None and st.button("Stop using it", key="ctx_drop", type="tertiary"):
-            _use_context(None)
-            st.rerun()
+    with st.popover("Context" + (" · on" if in_use else ""), icon=":material/history_edu:",
+                    width="stretch", help="Save or load session context"):
+        with st.container(key="sb_pop_context"):
+            st.markdown("**Save this session**")
+            st.caption("A Markdown file of what this session asked, found and decided, kept for this network: "
+                       "the next start asks whether to continue from it.")
+            with_summary = st.toggle("Add a summary by the model (one model call)", value=True, key="ctx_summary",
+                                     disabled=not st.session_state.messages)
+            if st.button("Save", key="ctx_save", type="primary", width="stretch",
+                         disabled=not st.session_state.messages or _ui_busy()):
+                with st.spinner("Writing the session context…"):
+                    st.session_state._context_saved = _build_session_context(with_summary)
+            done = st.session_state.get("_context_saved")
+            if done:
+                st.download_button("Download the file", data=done["text"].encode("utf-8"), icon=":material/download:",
+                                   file_name=done["file_name"], mime="text/markdown", key="ctx_download",
+                                   width="stretch", on_click="ignore")
+                st.caption(f"Saved for this network · {done['label']}.")
+                if done.get("error"):
+                    st.caption(f"⚠️ {done['error']} The file has the record without a summary.")
+                if done.get("unverified"):
+                    st.caption("⚠️ The summary has figures not found in this session's results: "
+                               + ", ".join(done["unverified"]))
+            st.divider()
+            st.markdown("**Continue from an earlier session**")
+            _render_context_choice("sidebar")
+            if in_use is not None and st.button("Stop using it", key="ctx_drop", type="tertiary"):
+                _use_context(None)
+                st.rerun()
 
 
 def _suggestion_context() -> dict:

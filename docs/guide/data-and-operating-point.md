@@ -11,7 +11,8 @@ consumes and each unit produces. That comes from one of three places.
 
 ## Choosing the operating point
 
-In the sidebar's **Operating point** card:
+In the sidebar's collapsible **Operating point** card (when collapsed, its
+header keeps the active timestamp or *Nominal* visible in one line):
 
 - **Measured / Forecast / Compare** chooses the dataset. *Compare* shows both
   and how far the forecast was off where they overlap.
@@ -94,13 +95,21 @@ value: *"rerun at power factor 0.90"*.
 If your data include `consumption_mvar` / `production_mvar`, the measured values
 are used wherever they are given, and the power factor only fills the gaps.
 
-## Data quality
+## Exploring data and data quality
 
-The **Data** tab has a **Data quality** panel for each dataset: coverage per
-substation, gaps, implausible power factors, values that look like kvar instead
-of Mvar, missing-value markers such as `-9999`. CONDUCTOR can read the same
-report: *"What does the data-quality report say, and does any of it affect the
-studies?"*
+The **Data** tab has three views:
+
+- **Time series** — interactive chart of **Measured**, **Forecast**, or **Both**
+  (with overlap shading and the active operating point marker), filterable by
+  substation and quantity, plus coverage and forecast-error KPI cards beneath
+  the chart.
+- **Table** — formatted tabular view of the selected series alongside a
+  **Summary** card (min, mean, max, non-empty ticks) and **Download CSV**.
+- **Data quality** — per-dataset report cards covering substation coverage,
+  gaps, implausible power factors, values that look like kvar instead of Mvar,
+  and missing-value markers such as `-9999`. CONDUCTOR can read the same
+  report: *"What does the data-quality report say, and does any of it affect
+  the studies?"*
 
 ## Synthetic data
 
