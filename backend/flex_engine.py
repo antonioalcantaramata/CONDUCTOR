@@ -20,7 +20,7 @@ from pyomo.environ import ConcreteModel, Set, Var, Param, Constraint,Reals
 from pyomo.environ import Objective, minimize, SolverFactory, NonNegativeReals
 from pyomo.opt import TerminationCondition
 import logging
-logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -728,12 +728,44 @@ def _served(m, l):
     return 1.0 - (m.Pdr[l] + m.Pshed[l]) / m.Pl[l]
 
 
+def _attach_bus_adjacency(model) -> None:
+    """Precompute O(|B|+|E|) bus adjacency maps on `model` so balance constraints
+    build in linear time instead of scanning every element/branch per bus."""
+    gens_at: dict[int, list] = {}
+    for g in model.G:
+        gens_at.setdefault(int(value(model.gen_bus[g])), []).append(g)
+    ext_at: dict[int, list] = {}
+    for e in model.Ext:
+        ext_at.setdefault(int(value(model.ext_bus[e])), []).append(e)
+    loads_at: dict[int, list] = {}
+    for l in model.L:
+        loads_at.setdefault(int(value(model.load_bus[l])), []).append(l)
+    shunts_at: dict[int, list] = {}
+    for s in model.S:
+        shunts_at.setdefault(int(value(model.shunt_bus[s])), []).append(s)
+    branches_from: dict[int, list[tuple[int, int]]] = {}
+    for i, j in model.Branches:
+        branches_from.setdefault(int(i), []).append((i, j))
+    model._gens_at = gens_at
+    model._ext_at = ext_at
+    model._loads_at = loads_at
+    model._shunts_at = shunts_at
+    model._branches_from = branches_from
+
+
 def active_power_balance_rule(m, bus_idx):
     # --- Contributions from generators, external grids, and shunts ---
-    P_inj = sum(m.Pg_new[g] for g in m.G if m.gen_bus[g] == bus_idx) \
-          + sum(m.Pext[e] for e in m.Ext if m.ext_bus[e] == bus_idx) \
-          - sum(m.Pl[l] * _served(m, l) for l in m.L if m.load_bus[l] == bus_idx) \
-          - sum(m.Ps_nom[s] * m.V[bus_idx] ** 2 for s in m.S if m.shunt_bus[s] == bus_idx) \
+    gens = m._gens_at.get(bus_idx, ()) if hasattr(m, "_gens_at") else [g for g in m.G if m.gen_bus[g] == bus_idx]
+    exts = m._ext_at.get(bus_idx, ()) if hasattr(m, "_ext_at") else [e for e in m.Ext if m.ext_bus[e] == bus_idx]
+    loads = m._loads_at.get(bus_idx, ()) if hasattr(m, "_loads_at") else [l for l in m.L if m.load_bus[l] == bus_idx]
+    shunts = m._shunts_at.get(bus_idx, ()) if hasattr(m, "_shunts_at") else [s for s in m.S if m.shunt_bus[s] == bus_idx]
+    branches = (m._branches_from.get(bus_idx, ()) if hasattr(m, "_branches_from")
+                else [(i, j) for (i, j) in m.Branches if i == bus_idx])
+
+    P_inj = sum(m.Pg_new[g] for g in gens) \
+          + sum(m.Pext[e] for e in exts) \
+          - sum(m.Pl[l] * _served(m, l) for l in loads) \
+          - sum(m.Ps_nom[s] * m.V[bus_idx] ** 2 for s in shunts) \
           - getattr(m, "fixed_demand", {}).get(bus_idx, (0.0, 0.0))[0]
 
     # --- Branch outflows ---
@@ -743,7 +775,7 @@ def active_power_balance_rule(m, bus_idx):
             m.Yft_real_used[i, j]*cos(m.theta[i]-m.theta[j]) +
             m.Yft_imag_used[i, j]*sin(m.theta[i]-m.theta[j])
         )
-        for (i, j) in m.Branches if i == bus_idx
+        for (i, j) in branches
     )
 
     # Convert per-unit flows to MW (× base power). For buses with no connected model terms,
@@ -756,17 +788,22 @@ def active_power_balance_rule(m, bus_idx):
 
 def reactive_power_balance_rule(m, bus_idx):
     # --- Contributions from generators, external grids, loads, and shunts ---
-    Q_inj = sum(m.Qg_new[g] for g in m.G if m.gen_bus[g] == bus_idx) \
-          + sum(m.Qext[e] for e in m.Ext if m.ext_bus[e] == bus_idx) \
-          - sum(m.Ql[l] * _served(m, l) for l in m.L if m.load_bus[l] == bus_idx) 
-            #\- sum(m.Qs[s] for s in m.S if m.shunt_bus[s] == bus_idx)
+    gens = m._gens_at.get(bus_idx, ()) if hasattr(m, "_gens_at") else [g for g in m.G if m.gen_bus[g] == bus_idx]
+    exts = m._ext_at.get(bus_idx, ()) if hasattr(m, "_ext_at") else [e for e in m.Ext if m.ext_bus[e] == bus_idx]
+    loads = m._loads_at.get(bus_idx, ()) if hasattr(m, "_loads_at") else [l for l in m.L if m.load_bus[l] == bus_idx]
+    shunts = m._shunts_at.get(bus_idx, ()) if hasattr(m, "_shunts_at") else [s for s in m.S if m.shunt_bus[s] == bus_idx]
+    branches = (m._branches_from.get(bus_idx, ()) if hasattr(m, "_branches_from")
+                else [(i, j) for (i, j) in m.Branches if i == bus_idx])
+
+    Q_inj = sum(m.Qg_new[g] for g in gens) \
+          + sum(m.Qext[e] for e in exts) \
+          - sum(m.Ql[l] * _served(m, l) for l in loads)
 
     # --- Add shunt reactive injection (voltage-dependent) ---
     # Qs_nom is Mvar at V=1.0; actual Q = Qs_nom * V^2
-    Q_shunts_at_bus = sum(m.Qs_nom[s] * (m.V[bus_idx]**2) for s in m.S if m.shunt_bus[s] == bus_idx)
+    Q_shunts_at_bus = sum(m.Qs_nom[s] * (m.V[bus_idx]**2) for s in shunts)
     # In your original code you subtracted model.Qs; keep same sign convention:
     Q_inj = Q_inj - Q_shunts_at_bus - getattr(m, "fixed_demand", {}).get(bus_idx, (0.0, 0.0))[1]
-
 
     # --- Branch outflows ---
     Q_flow = sum(
@@ -775,7 +812,7 @@ def reactive_power_balance_rule(m, bus_idx):
             m.Yft_imag_used[i, j]*cos(m.theta[i]-m.theta[j])
             - m.Yft_real_used[i, j]*sin(m.theta[i]-m.theta[j])
         )
-        for (i, j) in m.Branches if i == bus_idx
+        for (i, j) in branches
     )
 
     # Convert per-unit flows to MVAr (× base power). Guard against trivial bool expressions.
@@ -785,20 +822,21 @@ def reactive_power_balance_rule(m, bus_idx):
     return expr
 
 
+def build_opf_model(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, trafo_ranges, trafo_defaults, branch_to_trafo,
+                    missing_substation=None, opf_vm_lower: float = 0.95, opf_vm_upper: float = 1.05,
+                    lambda_p: float = 0.01, lambda_q: float = 0.001,
+                    pg_max_overrides: dict = None, pg_min_overrides: dict = None,
+                    min_power_factor: float = 0.95,
+                    current_safety_margin: float = 0.9,
+                    fixed_setpoints: dict = None,
+                    vm_upper_per_bus: dict = None,
+                    vm_lower_per_bus: dict = None,
+                    branch_limits: dict = None,
+                    load_flex: dict = None) -> ConcreteModel:
+    """Build the AC-OPF Pyomo model initialized from the power-flow state without solving it.
 
-
-
-def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, trafo_ranges, trafo_defaults, branch_to_trafo,
-                       missing_substation=None, opf_vm_lower: float = 0.95, opf_vm_upper: float = 1.05,
-                       lambda_p: float = 0.01, lambda_q: float = 0.001,
-                       pg_max_overrides: dict = None, pg_min_overrides: dict = None,
-                       min_power_factor: float = 0.95,
-                       current_safety_margin: float = 0.9,
-                       fixed_setpoints: dict = None,
-                       vm_upper_per_bus: dict = None,
-                       vm_lower_per_bus: dict = None,
-                       branch_limits: dict = None,
-                       load_flex: dict = None):
+    Callers that assemble composite problems (SCOPF, multi-period planning) can build
+    sub-blocks directly without paying 1–2 throwaway IPOPT solves per contingency/tick."""
 
     
     # -------------------------
@@ -828,16 +866,42 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
     model.B = Set(initialize=bus_indices)
     
     # -------------------------
-    # Step 3: Store base-case results from power flow
+    # Step 3: Store base-case results from power flow (falling back cleanly to
+    # net_base or flat start when the post-contingency power flow did not
+    # converge, so NaN values never poison Pyomo Params/Vars or crash IPOPT).
     # -------------------------
+    def _finite_float(val, default: float) -> float:
+        try:
+            f = float(val)
+            return f if math.isfinite(f) else default
+        except (TypeError, ValueError):
+            return default
+
+    slack_bus_vm_default = {}
+    slack_bus_va_default = {}
+    if not net.ext_grid.empty:
+        for _, erow in net.ext_grid.iterrows():
+            sb = int(erow["bus"])
+            slack_bus_vm_default[sb] = _finite_float(erow.get("vm_pu"), 1.0)
+            slack_bus_va_default[sb] = _finite_float(erow.get("va_degree"), 0.0)
+
     vm_pu_map = {}   # voltage magnitudes (p.u.)
     va_rad_map = {}  # voltage angles (radians)
-    
+    has_res_bus = hasattr(net, "res_bus") and not net.res_bus.empty
+    has_base_res_bus = hasattr(net_base, "res_bus") and not net_base.res_bus.empty
+
     for idx in net.bus.index:
         b = int(idx)
-        vm_pu_map[b] = float(net.res_bus.at[idx, 'vm_pu'])         # p.u. magnitude
-        va_deg = float(net.res_bus.at[idx, 'va_degree'])           # degrees
-        va_rad_map[b] = math.radians(va_deg)                       # convert to radians
+        vm_raw = net.res_bus.at[idx, 'vm_pu'] if (has_res_bus and idx in net.res_bus.index) else float("nan")
+        va_raw = net.res_bus.at[idx, 'va_degree'] if (has_res_bus and idx in net.res_bus.index) else float("nan")
+        vm = _finite_float(vm_raw, float("nan"))
+        va_deg = _finite_float(va_raw, float("nan"))
+        if not math.isfinite(vm) and has_base_res_bus and idx in net_base.res_bus.index:
+            vm = _finite_float(net_base.res_bus.at[idx, 'vm_pu'], float("nan"))
+        if not math.isfinite(va_deg) and has_base_res_bus and idx in net_base.res_bus.index:
+            va_deg = _finite_float(net_base.res_bus.at[idx, 'va_degree'], float("nan"))
+        vm_pu_map[b] = vm if math.isfinite(vm) else slack_bus_vm_default.get(b, 1.0)
+        va_rad_map[b] = math.radians(va_deg if math.isfinite(va_deg) else slack_bus_va_default.get(b, 0.0))
     
     # -------------------------
     # Step 4: Voltage magnitude and angle variables
@@ -972,10 +1036,13 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
                 continue  # out of service, or on an out-of-service bus (review 2.9)
             name = _sgen_name(row, idx)
             gen_name_list.append(name)
-            res_p = net.res_sgen.at[idx, "p_mw"]   if not net.res_sgen.empty and idx in net.res_sgen.index else float(row.get("p_mw",   0.0))
-            res_q = net.res_sgen.at[idx, "q_mvar"] if not net.res_sgen.empty and idx in net.res_sgen.index else float(row.get("q_mvar", 0.0))
-            P_base_data[name] = float(res_p)
-            Q_base_data[name] = float(res_q)
+            scale = _finite_float(row.get("scaling"), 1.0)
+            row_p = _finite_float(row.get("p_mw"), 0.0) * scale
+            row_q = _finite_float(row.get("q_mvar"), 0.0) * scale
+            res_p = _finite_float(net.res_sgen.at[idx, "p_mw"], row_p) if (not net.res_sgen.empty and idx in net.res_sgen.index) else row_p
+            res_q = _finite_float(net.res_sgen.at[idx, "q_mvar"], row_q) if (not net.res_sgen.empty and idx in net.res_sgen.index) else row_q
+            P_base_data[name] = res_p
+            Q_base_data[name] = res_q
             gen_bus_map[name]  = int(row["bus"])
 
     # --- Controllable generators (IEEE net.gen; absent in measured substation profiles) ---
@@ -990,8 +1057,11 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
             if name in gen_name_list:
                 continue  # avoid double-counting
             gen_name_list.append(name)
-            res_p = net.res_gen.at[idx, "p_mw"]   if not net.res_gen.empty and idx in net.res_gen.index else float(row.get("p_mw",   0.0))
-            res_q = net.res_gen.at[idx, "q_mvar"] if not net.res_gen.empty and idx in net.res_gen.index else float(row.get("q_mvar", 0.0))
+            scale = _finite_float(row.get("scaling"), 1.0)
+            row_p = _finite_float(row.get("p_mw"), 0.0) * scale
+            row_q = _finite_float(row.get("q_mvar"), 0.0) * scale
+            res_p = _finite_float(net.res_gen.at[idx, "p_mw"], row_p) if (not net.res_gen.empty and idx in net.res_gen.index) else row_p
+            res_q = _finite_float(net.res_gen.at[idx, "q_mvar"], row_q) if (not net.res_gen.empty and idx in net.res_gen.index) else row_q
             # Collect Q limits before storing the base Q so we can clip it.
             # pandapower runpp does NOT enforce Q limits for PV buses, so the raw
             # power-flow Q can exceed Qmax for synchronous condensers.  Clipping
@@ -1066,13 +1136,19 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
     def pg_bounds_rule(m, g):
         return (m.Pg_min[g], m.Pg_max[g])
     
-    # Decision variables: optimized generator outputs
-    model.Pg_new = Var(model.G, bounds=pg_bounds_rule)  # Active power (MW)
+    # Decision variables: optimized generator outputs (initialized from base power flow
+    # so callers that assemble composite models via build_opf_model without running Fold 1
+    # have valid starting values for every variable).
+    model.Pg_new = Var(
+        model.G,
+        bounds=pg_bounds_rule,
+        initialize=lambda m, g: min(max(P_base_data[g], Pg_min_data[g]), Pg_max_data[g]),
+    )  # Active power (MW)
 
     ### New code fro Qg_new
     ###################################################
     # Reactive power variable (no bounds here)
-    model.Qg_new = Var(model.G)
+    model.Qg_new = Var(model.G, initialize=Q_base_data)
     # The power-flow operating point, kept for `diagnose_infeasible`: its
     # re-solves start here, not from wherever a failed solve stopped.
     model._diagnosis_start = {
@@ -1147,8 +1223,12 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
 
     # Dictionaries: name -> active/reactive power from the moment's power flow
     _ext_res = net.res_ext_grid if _has_results(net.res_ext_grid) else net_base.res_ext_grid
-    ext_grid_data_p = dict(zip(ext_grid_name_list, _ext_res['p_mw']))
-    ext_grid_data_q = dict(zip(ext_grid_name_list, _ext_res['q_mvar']))
+    ext_grid_data_p = {
+        e: _finite_float(v, 0.0) for e, v in zip(ext_grid_name_list, _ext_res['p_mw'])
+    } if len(_ext_res) else {e: 0.0 for e in ext_grid_name_list}
+    ext_grid_data_q = {
+        e: _finite_float(v, 0.0) for e, v in zip(ext_grid_name_list, _ext_res['q_mvar'])
+    } if len(_ext_res) else {e: 0.0 for e in ext_grid_name_list}
 
     # Mapping: external grid name -> bus index
     ext_grid_bus_map = dict(zip(ext_grid_name_list, net_base.ext_grid['bus']))
@@ -1189,35 +1269,27 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
     branches_list = list(branch_data.keys())
     model.Branches = Set(initialize=branches_list, dimen=2)
 
-    # Variables to store used admittances (kept, but will be fixed)
-    model.Yff_real_used = Var(model.Branches)
-    model.Yff_imag_used = Var(model.Branches)
-    model.Yft_real_used = Var(model.Branches)
-    model.Yft_imag_used = Var(model.Branches)
-
-    # Fix Y values: for transformer branches use trafo_defaults; for lines use tap = 1 (base)
+    # Immutable admittance parameters (replaces 4*|Branches| fixed Var objects)
+    yff_r_init: dict = {}
+    yff_i_init: dict = {}
+    yft_r_init: dict = {}
+    yft_i_init: dict = {}
     for (i, j) in branches_list:
-     
         if (i, j) in branch_to_trafo:
-            # Transformer branch — get its trafo index and neutral tap
             trafo_idx = branch_to_trafo[(i, j)]
-    
-            # Neutral tap as an integer key into the Y dictionaries.
-            t_default = _neutral_tap(net, trafo_idx)
-
-            model.Yff_real_used[i, j].fix(Yff_r[(i, j), t_default])
-            model.Yff_imag_used[i, j].fix(Yff_i[(i, j), t_default])
-            model.Yft_real_used[i, j].fix(Yft_r[(i, j), t_default])
-            model.Yft_imag_used[i, j].fix(Yft_i[(i, j), t_default])
+            t_key = _neutral_tap(net, trafo_idx)
         else:
-            # Line branch — use the base (tap=1) admittance you've used elsewhere
-            base_t = 1
-            model.Yff_real_used[i, j].fix(Yff_r[(i, j), base_t])
-            model.Yff_imag_used[i, j].fix(Yff_i[(i, j), base_t])
-            model.Yft_real_used[i, j].fix(Yft_r[(i, j), base_t])
-            model.Yft_imag_used[i, j].fix(Yft_i[(i, j), base_t])
+            t_key = 1
+        yff_r_init[(i, j)] = float(Yff_r[(i, j), t_key])
+        yff_i_init[(i, j)] = float(Yff_i[(i, j), t_key])
+        yft_r_init[(i, j)] = float(Yft_r[(i, j), t_key])
+        yft_i_init[(i, j)] = float(Yft_i[(i, j), t_key])
 
-    
+    model.Yff_real_used = Param(model.Branches, initialize=yff_r_init)
+    model.Yff_imag_used = Param(model.Branches, initialize=yff_i_init)
+    model.Yft_real_used = Param(model.Branches, initialize=yft_r_init)
+    model.Yft_imag_used = Param(model.Branches, initialize=yft_i_init)
+
     # ============================================================
     # --- 8. Branch current parameters (lines + trafos) ---
     # ============================================================
@@ -1226,17 +1298,15 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
         initialize={(i, j): branch_data[(i, j)]['Ibase_from_kA'] for (i, j) in branches_list},
         within=Reals
     )
-    
+
     model.I_from_max = Param(
         model.Branches,
         initialize={(i, j): branch_data[(i, j)]['I_from_max'] for (i, j) in branches_list},
         within=Reals
     )
-    
 
+    _attach_bus_adjacency(model)
     model.active_balance = Constraint(model.B, rule=active_power_balance_rule)
-
-    # Add constraint to model
     model.reactive_balance = Constraint(model.B, rule=reactive_power_balance_rule)
 
     _csm = float(current_safety_margin)
@@ -1273,28 +1343,37 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
 
     model.obj = Objective(rule=objective_rule, sense=minimize)
 
-    from pyomo.environ import SolverFactory    
-
-    opt = SolverFactory('ipopt')
-
     # A set-point outside its unit's range used to make IPOPT raise in Fold 2
     # ("trivially infeasible variable"), answered as a bare HTTP 500.
-    fixed_setpoints = _checked_pins(model, fixed_setpoints)
+    checked = _checked_pins(model, fixed_setpoints)
+    model._checked_fixed_setpoints = checked
+    if checked:
+        for _name, _mw in checked.items():
+            if _name in model.G:
+                model.Pg_new[_name].fix(float(_mw))
+            elif _name in model.Ext:
+                model.Pext[_name].fix(float(_mw))
+    return model
+
+
+def solve_opf_model(model: ConcreteModel, fixed_setpoints: dict | None = None):
+    """Solve a built AC-OPF model with Fold 1 (base dispatch fixed) → Fold 2 (flexibility enabled)."""
+    opt = SolverFactory('ipopt')
+    checked = (getattr(model, "_checked_fixed_setpoints", None)
+               if fixed_setpoints is None else _checked_pins(model, fixed_setpoints))
 
     # =====================================================
     # FOLD 1 — FIX GENERATION
     # =====================================================
-    print("▶ Fold 1: Checking feasibility with base generation fixed")
-
-    fold1_success = False
+    logger.debug("Fold 1: Checking feasibility with base generation fixed")
 
     try:
         for g in model.G:
-            p_pin = float(fixed_setpoints[g]) if (fixed_setpoints and g in fixed_setpoints) else value(model.Pg_base[g])
+            p_pin = float(checked[g]) if (checked and g in checked) else value(model.Pg_base[g])
             model.Pg_new[g].fix(p_pin)
             model.Qg_new[g].fix(value(model.Qg_base[g]))
-        if fixed_setpoints:
-            for _name, _mw in fixed_setpoints.items():
+        if checked:
+            for _name, _mw in checked.items():
                 if _name in model.Ext:
                     model.Pext[_name].fix(float(_mw))
 
@@ -1302,18 +1381,16 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
         tc1 = res1.solver.termination_condition
 
         if tc1 == TerminationCondition.optimal:
-            print("✅ Base dispatch is feasible — no flexibility applied.")
-            fold1_success = True
+            logger.debug("Base dispatch is feasible — no flexibility applied.")
             return res1, model
-    
-    except Exception as e:
-        print(f"⚠ Fold 1 failed with exception: {e}")
 
-    
+    except Exception as e:
+        logger.debug("Fold 1 failed with exception: %s", e)
+
     # =====================================================
     # FOLD 2 — UNFIX GENERATION
     # =====================================================
-    print("▶ Fold 2: Dispatch infeasible — enabling flexibility")
+    logger.debug("Fold 2: Dispatch infeasible — enabling flexibility")
 
     for g in model.G:
         model.Pg_new[g].unfix()
@@ -1321,8 +1398,8 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
 
     # Re-apply user-specified fixed setpoints — these elements remain pinned
     # throughout Fold 2 so only the other generators are free to redispatch.
-    if fixed_setpoints:
-        for _name, _mw in fixed_setpoints.items():
+    if checked:
+        for _name, _mw in checked.items():
             if _name in model.G:
                 model.Pg_new[_name].fix(float(_mw))
             elif _name in model.Ext:
@@ -1331,17 +1408,40 @@ def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, tra
     try:
         res2 = opt.solve(model, tee=False)
         tc2 = res2.solver.termination_condition
-        
+
         if tc2 == TerminationCondition.optimal:
-            print("✅ Flex optimization converged optimally.")
+            logger.debug("Flex optimization converged optimally.")
         else:
-            print(f"❌ Flex optimization failed (termination = {tc2})")
-    
+            logger.debug("Flex optimization failed (termination = %s)", tc2)
+
     except Exception as e:
-        print(f"❌ Fold 2 solver raised an exception: {e}")
+        logger.debug("Fold 2 solver raised an exception: %s", e)
         res2 = None
 
     return res2, model
+
+
+def optimization_model_base(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, trafo_ranges, trafo_defaults, branch_to_trafo,
+                            missing_substation=None, opf_vm_lower: float = 0.95, opf_vm_upper: float = 1.05,
+                            lambda_p: float = 0.01, lambda_q: float = 0.001,
+                            pg_max_overrides: dict = None, pg_min_overrides: dict = None,
+                            min_power_factor: float = 0.95,
+                            current_safety_margin: float = 0.9,
+                            fixed_setpoints: dict = None,
+                            vm_upper_per_bus: dict = None,
+                            vm_lower_per_bus: dict = None,
+                            branch_limits: dict = None,
+                            load_flex: dict = None):
+    model = build_opf_model(
+        net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, trafo_ranges, trafo_defaults, branch_to_trafo,
+        missing_substation=missing_substation, opf_vm_lower=opf_vm_lower, opf_vm_upper=opf_vm_upper,
+        lambda_p=lambda_p, lambda_q=lambda_q, pg_max_overrides=pg_max_overrides,
+        pg_min_overrides=pg_min_overrides, min_power_factor=min_power_factor,
+        current_safety_margin=current_safety_margin, fixed_setpoints=fixed_setpoints,
+        vm_upper_per_bus=vm_upper_per_bus, vm_lower_per_bus=vm_lower_per_bus,
+        branch_limits=branch_limits, load_flex=load_flex,
+    )
+    return solve_opf_model(model, fixed_setpoints=model._checked_fixed_setpoints)
 
 
 
@@ -1956,12 +2056,14 @@ def scenario_optimization_model_base(
         model.theta[slack_bus, k].fix(va_rad_map[slack_bus])
         _fix_slack_voltage(model.V[slack_bus, k], vm_pu_map[slack_bus])
 
-    # Scenario AC balance constraints.
+    # Scenario AC balance constraints (O(|B|+|E|) via precomputed adjacency maps).
+    _attach_bus_adjacency(model)
+
     def active_balance_rule(m, b, k):
-        p_gen = sum(m.Pinj[g, k] for g in m.G if m.gen_bus[g] == b)
-        p_ext = sum(m.Pext[e, k] for e in m.Ext if m.ext_bus[e] == b)
-        p_load = sum(m.Pl0[l] * m.load_mult[k] for l in m.L if m.load_bus[l] == b)
-        p_sh = sum(m.Ps_nom[s] * (m.V[b, k] ** 2) for s in m.S if m.shunt_bus[s] == b)
+        p_gen = sum(m.Pinj[g, k] for g in m._gens_at.get(b, ()))
+        p_ext = sum(m.Pext[e, k] for e in m._ext_at.get(b, ()))
+        p_load = sum(m.Pl0[l] * m.load_mult[k] for l in m._loads_at.get(b, ()))
+        p_sh = sum(m.Ps_nom[s] * (m.V[b, k] ** 2) for s in m._shunts_at.get(b, ()))
         p_inj = p_gen + p_ext - p_load - p_sh
         p_flow = sum(
             m.V[i, k] ** 2 * m.Yff_real_used[i, j]
@@ -1969,7 +2071,7 @@ def scenario_optimization_model_base(
                 m.Yft_real_used[i, j] * cos(m.theta[i, k] - m.theta[j, k])
                 + m.Yft_imag_used[i, j] * sin(m.theta[i, k] - m.theta[j, k])
             )
-            for (i, j) in m.Branches if i == b
+            for (i, j) in m._branches_from.get(b, ())
         )
         expr = p_inj == p_flow * m.Sbase
         if isinstance(expr, (bool, np.bool_)):
@@ -1977,10 +2079,10 @@ def scenario_optimization_model_base(
         return expr
 
     def reactive_balance_rule(m, b, k):
-        q_gen = sum(m.Qg_new[g] for g in m.G if m.gen_bus[g] == b)
-        q_ext = sum(m.Qext[e, k] for e in m.Ext if m.ext_bus[e] == b)
-        q_load = sum(m.Ql0[l] * m.load_mult[k] for l in m.L if m.load_bus[l] == b)
-        q_sh = sum(m.Qs_nom[s] * (m.V[b, k] ** 2) for s in m.S if m.shunt_bus[s] == b)
+        q_gen = sum(m.Qg_new[g] for g in m._gens_at.get(b, ()))
+        q_ext = sum(m.Qext[e, k] for e in m._ext_at.get(b, ()))
+        q_load = sum(m.Ql0[l] * m.load_mult[k] for l in m._loads_at.get(b, ()))
+        q_sh = sum(m.Qs_nom[s] * (m.V[b, k] ** 2) for s in m._shunts_at.get(b, ()))
         q_inj = q_gen + q_ext - q_load - q_sh
         q_flow = sum(
             - m.V[i, k] ** 2 * m.Yff_imag_used[i, j]
@@ -1988,7 +2090,7 @@ def scenario_optimization_model_base(
                 m.Yft_imag_used[i, j] * cos(m.theta[i, k] - m.theta[j, k])
                 - m.Yft_real_used[i, j] * sin(m.theta[i, k] - m.theta[j, k])
             )
-            for (i, j) in m.Branches if i == b
+            for (i, j) in m._branches_from.get(b, ())
         )
         expr = q_inj == q_flow * m.Sbase
         if isinstance(expr, (bool, np.bool_)):

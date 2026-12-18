@@ -133,6 +133,62 @@ class GeminiProvider:
             )
         return self._to_model_response(response)
 
+    def stream_chat(
+        self,
+        messages: list[dict],
+        tools: list,
+        system: str,
+        on_event: Callable[[str, dict], None] | None = None,
+        on_text_chunk: Callable[[str], None] | None = None,
+    ) -> ModelResponse:
+        """Stream text deltas via `generate_content_stream`; falls back cleanly to
+        `chat()` on retryable errors or unsupported streaming."""
+        if on_text_chunk is None:
+            return self.chat(messages, tools, system, on_event=on_event)
+        contents = self._to_contents(messages)
+        config = self._config(tools, system, self.thinking_level)
+        try:
+            stream = self._get_client().models.generate_content_stream(
+                model=self.model, contents=contents, config=config,
+            )
+            text_parts: list[str] = []
+            text_signature: str | None = None
+            tool_calls: list[ToolCall] = []
+            last_chunk = None
+            for chunk in stream:
+                last_chunk = chunk
+                parts = (chunk.candidates[0].content.parts or []) if getattr(chunk, "candidates", None) else []
+                for part in parts:
+                    if part.text and not getattr(part, "thought", False):
+                        text_parts.append(part.text)
+                        if text_signature is None and getattr(part, "thought_signature", None):
+                            text_signature = _encode_signature(part.thought_signature)
+                        if not tool_calls:
+                            try:
+                                on_text_chunk(part.text)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    elif part.function_call and part.function_call.name:
+                        tool_calls.append(ToolCall(
+                            name=part.function_call.name,
+                            args=_sanitize_for_proto(dict(part.function_call.args))
+                            if part.function_call.args else {},
+                            signature=_encode_signature(getattr(part, "thought_signature", None)),
+                            id=getattr(part.function_call, "id", None),
+                        ))
+            return ModelResponse(
+                text="".join(text_parts).strip(),
+                tool_calls=tool_calls,
+                raw=last_chunk,
+                signature=text_signature,
+            )
+        except Exception:  # noqa: BLE001 — fall back to full retry + fallback chain in chat()
+            logger.debug("Gemini streaming failed; falling back to non-streaming.", exc_info=True)
+            resp = self.chat(messages, tools, system, on_event=on_event)
+            if not resp.wants_tools and resp.text:
+                on_text_chunk(resp.text)
+            return resp
+
     def fallback_chain(self) -> list[str]:
         """Models to try, in order, when the current one's daily free quota is
         spent: GEMINI_FALLBACK_MODELS, else the catalog's chain. Free tier only."""

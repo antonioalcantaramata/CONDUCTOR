@@ -54,7 +54,8 @@ def test_the_layer_map_draws(cigre_layer):
     for by in lm.MODES:
         fig = lm.render_layer_map(network, positions, layer, by)
         names = {t.name for t in fig.data if t.name}
-        assert "external grid" in names and len(fig.data) > len(network.edges)
+        line_segments = sum(sum(1 for x in t.x if x is None) for t in fig.data if t.mode == "lines")
+        assert "external grid" in names and line_segments == len(network.edges)
 
 
 # --- The reading check on facts -----------------------------------------------------------------------------

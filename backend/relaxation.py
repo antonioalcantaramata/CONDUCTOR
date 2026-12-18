@@ -113,11 +113,26 @@ def soc_relax(m) -> str | None:
     def y(name, i, j):
         return value(getattr(m, name)[i, j])
 
+    # Precompute O(|B|+|E|) bus adjacency maps once for SOC balance constraints.
+    branches_from: dict[int, list[tuple[int, int]]] = {}
+    for i, j in m.Branches:
+        branches_from.setdefault(int(i), []).append((i, j))
+    gens_at: dict[int, list] = {}
+    for g in m.G:
+        gens_at.setdefault(int(value(m.gen_bus[g])), []).append(g)
+    ext_at: dict[int, list] = {}
+    for e in m.Ext:
+        ext_at.setdefault(int(value(m.ext_bus[e])), []).append(e)
+    loads_at: dict[int, list] = {}
+    for l in m.L:
+        loads_at.setdefault(int(value(m.load_bus[l])), []).append(l)
+    shunts_at: dict[int, list] = {}
+    for s in m.S:
+        shunts_at.setdefault(int(value(m.shunt_bus[s])), []).append(s)
+
     def flows(b):
         p = q = 0.0
-        for i, j in m.Branches:
-            if i != b:
-                continue
+        for i, j in branches_from.get(int(b), ()):
             c_ij, s_ij = cs(int(i), int(j))
             gff, bff = y("Yff_real_used", i, j), y("Yff_imag_used", i, j)
             gft, bft = y("Yft_real_used", i, j), y("Yft_imag_used", i, j)
@@ -130,19 +145,21 @@ def soc_relax(m) -> str | None:
     def active_rule(m, b):
         if b not in m.active_balance or not m.active_balance[b].active:
             return Constraint.Skip
-        injected = (sum(m.Pg_new[g] for g in m.G if m.gen_bus[g] == b)
-                    + sum(m.Pext[e] for e in m.Ext if m.ext_bus[e] == b)
-                    - sum(m.Pl[l] * fe._served(m, l) for l in m.L if m.load_bus[l] == b)
-                    - sum(m.Ps_nom[s] * m.rx_c[b] for s in m.S if m.shunt_bus[s] == b))
+        bi = int(b)
+        injected = (sum(m.Pg_new[g] for g in gens_at.get(bi, ()))
+                    + sum(m.Pext[e] for e in ext_at.get(bi, ()))
+                    - sum(m.Pl[l] * fe._served(m, l) for l in loads_at.get(bi, ()))
+                    - sum(m.Ps_nom[s] * m.rx_c[b] for s in shunts_at.get(bi, ())))
         return injected - flows(b)[0] * m.Sbase == 0
 
     def reactive_rule(m, b):
         if b not in m.reactive_balance or not m.reactive_balance[b].active:
             return Constraint.Skip
-        injected = (sum(m.Qg_new[g] for g in m.G if m.gen_bus[g] == b)
-                    + sum(m.Qext[e] for e in m.Ext if m.ext_bus[e] == b)
-                    - sum(m.Ql[l] * fe._served(m, l) for l in m.L if m.load_bus[l] == b)
-                    - sum(m.Qs_nom[s] * m.rx_c[b] for s in m.S if m.shunt_bus[s] == b))
+        bi = int(b)
+        injected = (sum(m.Qg_new[g] for g in gens_at.get(bi, ()))
+                    + sum(m.Qext[e] for e in ext_at.get(bi, ()))
+                    - sum(m.Ql[l] * fe._served(m, l) for l in loads_at.get(bi, ()))
+                    - sum(m.Qs_nom[s] * m.rx_c[b] for s in shunts_at.get(bi, ())))
         return injected - flows(b)[1] * m.Sbase == 0
 
     # |I_ij|² = |Y_ff|² c_ii + |Y_ft|² c_jj + 2 Re(Y_ff conj(Y_ft)(c_ij + j s_ij)):

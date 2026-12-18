@@ -461,12 +461,14 @@ def check(record: dict, grid: dict | None = None, dispatch: dict | None = None,
     # the one reading that changed its conclusion.
     order = plan
     skipped = [f"{_label(t)}: {r.label}" for t, _, _, r in order[MAX_RERUNS:]]
+    batch = order[:MAX_RERUNS]
     outcomes: list[Outcome] = []
     started = time.perf_counter()
-    for tool, args, result, reading in order[:MAX_RERUNS]:
+
+    def _run_one(item):
+        tool, args, result, reading = item
         if time.perf_counter() - started > TIME_BUDGET_S:
-            skipped.append(f"{_label(tool)}: {reading.label} (time budget)")
-            continue
+            return None, f"{_label(tool)}: {reading.label} (time budget)"
         before = verdict(tool, result)
         if on_event:
             on_event("reading_check", {"name": tool, "reading": reading.label})
@@ -480,10 +482,29 @@ def check(record: dict, grid: dict | None = None, dispatch: dict | None = None,
         took = time.perf_counter() - t0
         if after is None:
             why = (again.get("error") if isinstance(again, dict) else None) or "no result"
-            outcomes.append(Outcome(tool, reading, FAILED, before.text, f"could not be re-run ({str(why)[:120]})",
-                                    took))
-            continue
-        outcomes.append(Outcome(tool, reading, compare(before, after), before.text, after.text, took))
+            return Outcome(tool, reading, FAILED, before.text, f"could not be re-run ({str(why)[:120]})",
+                           took), None
+        return Outcome(tool, reading, compare(before, after), before.text, after.text, took), None
+
+    if len(batch) > 1 and TIME_BUDGET_S > 0.05:
+        import contextvars
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(8, len(batch))) as pool:
+            futures = [pool.submit(contextvars.copy_context().run, _run_one, item) for item in batch]
+            for fut in futures:
+                outcome, skip_reason = fut.result()
+                if outcome is not None:
+                    outcomes.append(outcome)
+                elif skip_reason is not None:
+                    skipped.append(skip_reason)
+    else:
+        for item in batch:
+            outcome, skip_reason = _run_one(item)
+            if outcome is not None:
+                outcomes.append(outcome)
+            elif skip_reason is not None:
+                skipped.append(skip_reason)
     return Report(tuple(outcomes), tuple(skipped))
 
 

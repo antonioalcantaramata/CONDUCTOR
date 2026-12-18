@@ -525,6 +525,37 @@ def subject_names(record: dict) -> frozenset:
     )
 
 
+def digit_element_names(record: dict) -> frozenset[str]:
+    """Known asset/element names from the grid facts and tool results that
+    contain digits (e.g. 'WKA 7', 'PV 9', 'CHP diesel 1', 'Residential fuel
+    cell 2'), used so bare numbers embedded inside a proper element name are
+    not extracted as numeric claims."""
+    found: set[str] = set()
+    grid = record.get("grid") if isinstance(record, dict) else None
+    if isinstance(grid, dict):
+        for key in ("unit_names", "substation_names"):
+            for name in grid.get(key) or ():
+                if isinstance(name, str) and name.strip():
+                    found.add(name.strip())
+
+    def scan(node: Any) -> None:
+        if isinstance(node, dict):
+            for key in ("name", "element", "bus_name", "line_name", "trafo_name"):
+                val = node.get(key)
+                if isinstance(val, str) and val.strip():
+                    found.add(val.strip())
+            for val in node.values():
+                scan(val)
+        elif isinstance(node, (list, tuple)):
+            for val in node:
+                scan(val)
+
+    for entry in (record.get("tool_results") or []) if isinstance(record, dict) else []:
+        if isinstance(entry, dict) and entry.get("name") not in AGENT_WRITTEN:
+            scan(entry.get("result"))
+    return frozenset(n for n in found if any(c.isdigit() for c in n) and any(c.isalpha() for c in n))
+
+
 # Tools whose content the agent itself wrote (the investigation record: its
 # hypotheses and findings). Their numbers are the answer's own, restated, so
 # they are never a source — or a figure could be "traced" to the agent's note
@@ -1046,8 +1077,31 @@ def _occurrences(cleaned: str, names: Iterable[str]) -> list[tuple[int, str]]:
     return sorted((start, name) for start, _, name in spans)
 
 
+def _subject_digit_spans(cleaned: str, subjects: Iterable[str]) -> list[tuple[int, int]]:
+    """Spans of known element names in `cleaned` that contain digits (e.g. 'WKA 7',
+    'PV 9', 'CHP diesel 1', 'Residential fuel cell 2') so bare index numbers
+    embedded inside an asset's proper name are not misread as numeric claims."""
+    spans: list[tuple[int, int]] = []
+    # Longest names first so 'Residential fuel cell 2' claims its span before 'fuel cell 2'.
+    names = sorted(
+        {str(s).strip() for s in subjects if s and any(ch.isdigit() for ch in str(s)) and any(ch.isalpha() for ch in str(s))},
+        key=len,
+        reverse=True,
+    )
+    for name in names:
+        pat = re.compile(
+            r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])"
+            r"(?!\s?(?:%|MW|Mvar|MVAr|MVA|kV|p\.?u\.?|€|EUR|h\b|min\b))",
+            re.IGNORECASE,
+        )
+        for m in pat.finditer(cleaned):
+            spans.append((m.start(), m.end()))
+    return spans
+
+
 def check_answer(answer: str, sources: list[Any],
-                 subjects: Iterable[str] = ()) -> ProvenanceReport:
+                 subjects: Iterable[str] = (),
+                 ignore_names: Iterable[str] = ()) -> ProvenanceReport:
     """Grade every figure in an answer.
 
     `subjects` are the element names the prose can be about. Without them the
@@ -1055,12 +1109,16 @@ def check_answer(answer: str, sources: list[Any],
     is the behaviour before scoping and still the right one when the payload
     has no subject structure.
     """
-    claims = extract_claims(answer)
+    # Names are found in the text that keeps them; positions match the claims' (see `_strip_noise`).
+    cleaned = _strip_noise(answer or "", keep_names=True)
+    name_spans = _subject_digit_spans(cleaned, (*subjects, *ignore_names))
+    claims = [
+        c for c in extract_claims(answer)
+        if not (c.unit is None and c.decimals == 0 and any(a <= c.position < b for a, b in name_spans))
+    ]
 
     # A subject is only usable if the payload actually partitions by it.
     scoped = {name for source in sources for name in _scopes_of(source)}
-    # Names are found in the text that keeps them; positions match the claims' (see `_strip_noise`).
-    cleaned = _strip_noise(answer or "", keep_names=True)
     occurrences = _occurrences(cleaned, [s for s in subjects if s in scoped])
 
     vocabulary = frozenset(subjects)
@@ -1441,4 +1499,5 @@ def check_turn(record: dict) -> ProvenanceReport:
         answer_to_check(record.get("assistant") or "", record.get("tool_calls") or ()),
         collect_sources(record),
         subjects=subject_names(record),
+        ignore_names=digit_element_names(record),
     )

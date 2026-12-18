@@ -35,8 +35,10 @@ Pure functions of a pandapower network: no app state, no HTTP.
 
 from __future__ import annotations
 
+import collections
 import difflib
 import re
+import threading
 import unicodedata
 from typing import NamedTuple
 
@@ -173,17 +175,98 @@ def _index(net, tables: tuple[str, ...], text) -> Match | None:
     return None
 
 
+_RESOLVE_CACHE: collections.OrderedDict = collections.OrderedDict()
+_RESOLVE_CACHE_LOCK = threading.Lock()
+_RESOLVE_CACHE_MAX = 16
+
+
+def _table_version(net, tables: tuple[str, ...]) -> tuple:
+    """Fast structural fingerprint of the tables searched by `resolve`: invalidates
+    automatically on any row addition, deletion, rename, or bus reconnection."""
+    sig = []
+    # Bus names affect line/trafo/unit display labels too, so always include bus if present.
+    seen_tables = tuple(dict.fromkeys(("bus", *tables)))
+    for t in seen_tables:
+        if t not in net:
+            sig.append((t, 0))
+            continue
+        df = net[t]
+        n = len(df)
+        if not n:
+            sig.append((t, 0))
+            continue
+        parts = [t, n, tuple(df.index)]
+        for col in ("name", "loaded_name", "substation_name", "loaded_unit"):
+            if col in df.columns:
+                parts.append(tuple(df[col].tolist()))
+        if t == "line":
+            parts.append(tuple(df["from_bus"].tolist()))
+            parts.append(tuple(df["to_bus"].tolist()))
+        elif t == "trafo":
+            parts.append(tuple(df["hv_bus"].tolist()))
+            parts.append(tuple(df["lv_bus"].tolist()))
+        elif t in ("gen", "sgen", "storage", "load"):
+            parts.append(tuple(df["bus"].tolist()))
+        sig.append(tuple(parts))
+    return tuple(sig)
+
+
+def _get_index(net, tables: tuple[str, ...]) -> dict:
+    """O(1) lookup index for `net` across `tables`, cached by (id(net), version, tables)."""
+    ver = _table_version(net, tables)
+    cache_key = (id(net), tables, ver)
+    with _RESOLVE_CACHE_LOCK:
+        hit = _RESOLVE_CACHE.get(cache_key)
+        if hit is not None:
+            _RESOLVE_CACHE.move_to_end(cache_key)
+            return hit
+
+    exact_by_key: dict[str, list[tuple[str, int]]] = {}
+    entries: list[tuple[str, int, str, tuple[str, ...]]] = []
+    ends_map: dict[tuple[int, int], list[tuple[str, int]]] = {}
+    suggest_by_key: dict[str, str] = {}
+
+    for etype in tables:
+        tbl = net[etype]
+        if etype in ("line", "trafo"):
+            c1, c2 = ("from_bus", "to_bus") if etype == "line" else ("hv_bus", "lv_bus")
+            for i in tbl.index:
+                ii = int(i)
+                a, b = int(tbl.at[i, c1]), int(tbl.at[i, c2])
+                ends_map.setdefault((a, b) if a <= b else (b, a), []).append((etype, ii))
+        for i in tbl.index:
+            ii = int(i)
+            disp = display(net, etype, ii)
+            labs = labels(net, etype, ii)
+            keyed = tuple(dict.fromkeys(k for lab in labs if (k := key(lab))))
+            entries.append((etype, ii, disp, keyed))
+            for k in keyed:
+                exact_by_key.setdefault(k, []).append((etype, ii))
+                suggest_by_key.setdefault(k, disp)
+
+    built = {
+        "exact": exact_by_key,
+        "entries": entries,
+        "ends": ends_map,
+        "suggest": suggest_by_key,
+    }
+    with _RESOLVE_CACHE_LOCK:
+        _RESOLVE_CACHE[cache_key] = built
+        while len(_RESOLVE_CACHE) > _RESOLVE_CACHE_MAX:
+            _RESOLVE_CACHE.popitem(last=False)
+    return built
+
+
 def _exact(net, tables: tuple[str, ...], wanted: str) -> list[tuple[str, int]]:
     k = key(wanted)
     if not k:
         return []
-    return [(etype, int(i)) for etype in tables for i in net[etype].index
-            if any(key(lab) == k for lab in labels(net, etype, int(i)))]
+    return list(_get_index(net, tables)["exact"].get(k, ()))
 
 
 def _ends(net, tables: tuple[str, ...], wanted: str) -> list[tuple[str, int]]:
     """Branches named by their two ends, in either order."""
-    branch_tables = [t for t in tables if t in ("line", "trafo")]
+    branch_tables = tuple(t for t in tables if t in ("line", "trafo"))
     if not branch_tables:
         return []
     text = re.sub(r"^\s*between\s+", "", wanted, flags=re.IGNORECASE)
@@ -195,12 +278,8 @@ def _ends(net, tables: tuple[str, ...], wanted: str) -> list[tuple[str, int]]:
         a, b = (find(net, p, ("bus",)).idx for p in parts)
     except ResolveError:
         return []
-    out = []
-    for etype in branch_tables:
-        tbl = net[etype]
-        c1, c2 = ("from_bus", "to_bus") if etype == "line" else ("hv_bus", "lv_bus")
-        out += [(etype, int(i)) for i in tbl.index if {int(tbl.at[i, c1]), int(tbl.at[i, c2])} == {a, b}]
-    return out
+    pair = (a, b) if a <= b else (b, a)
+    return list(_get_index(net, branch_tables)["ends"].get(pair, ()))
 
 
 def _partial(net, tables: tuple[str, ...], wanted: str) -> list[tuple[str, int]]:
@@ -212,8 +291,8 @@ def _partial(net, tables: tuple[str, ...], wanted: str) -> list[tuple[str, int]]
     if not k:
         return []
     pat = re.compile(r"(?:^| )" + re.escape(k) + r"(?: |$)")
-    hits = [(etype, int(i)) for etype in tables for i in net[etype].index
-            if any(pat.search(key(lab)) for lab in labels(net, etype, int(i)))]
+    hits = [(etype, ii) for etype, ii, _disp, keyed in _get_index(net, tables)["entries"]
+            if any(pat.search(kl) for kl in keyed)]
     return hits if len(hits) > 1 or len(k.replace(" ", "")) >= 4 else []
 
 
@@ -237,11 +316,7 @@ def _external(net, wanted: str) -> str | None:
 
 def _suggest(net, tables: tuple[str, ...], wanted: str, n: int = 5) -> list[str]:
     """The closest names, as results show them."""
-    by_key: dict[str, str] = {}
-    for etype in tables:
-        for i in net[etype].index:
-            for lab in labels(net, etype, int(i)):
-                by_key.setdefault(key(lab), display(net, etype, int(i)))
+    by_key = _get_index(net, tables)["suggest"]
     close = difflib.get_close_matches(key(wanted), list(by_key), n=n * 2, cutoff=0.5)
     return list(dict.fromkeys(by_key[c] for c in close))[:n]
 

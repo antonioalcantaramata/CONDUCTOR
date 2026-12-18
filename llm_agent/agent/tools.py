@@ -16,6 +16,7 @@ import contextvars
 import difflib
 import json
 import re
+import threading
 import httpx
 from .config import BASE_URL, HTTP_TIMEOUT, ontology_enabled
 from .investigation_record import REQUESTS_FILE as TOOL_REQUESTS_FILE
@@ -23,9 +24,35 @@ from .investigation_record import REQUESTS_FILE as TOOL_REQUESTS_FILE
 # ---------------------------------------------------------------------------
 # Shared state — cleared by loop.py at the start of every agent turn.
 # Streamlit reads this list to decide which charts to render.
+# Multi-session isolation: when a turn runs inside `capture_results()`, writes
+# go to the turn's ContextVar buffer (and mirror into `_last_tool_results` for
+# backward-compatible single-session callers and tests).
 # ---------------------------------------------------------------------------
 _last_tool_results: list[tuple[str, dict]] = []
+_TURN_RESULTS: contextvars.ContextVar[list[tuple[str, dict]] | None] = contextvars.ContextVar(
+    "turn_results", default=None
+)
+_TURN_MIRROR: contextvars.ContextVar[bool] = contextvars.ContextVar("turn_mirror", default=True)
+_RESULTS_LOCK = threading.Lock()
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# Persistent HTTP pool for backend calls (HTTP/1.1 keep-alive).
+# Keep a reference to the original httpx.Client class so unit tests that
+# monkeypatch `tools.httpx.Client` still intercept requests seamlessly.
+_ORIG_HTTPX_CLIENT = httpx.Client
+_HTTP_POOL_LOCK = threading.Lock()
+_HTTP_POOL: httpx.Client | None = None
+
+
+def _get_http_pool() -> httpx.Client:
+    global _HTTP_POOL
+    if _HTTP_POOL is None or _HTTP_POOL.is_closed:
+        with _HTTP_POOL_LOCK:
+            if _HTTP_POOL is None or _HTTP_POOL.is_closed:
+                _HTTP_POOL = _ORIG_HTTPX_CLIENT(
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                )
+    return _HTTP_POOL
 
 
 def _unsupported_kwargs_result(tool_name: str, kwargs: dict, supported_extra: set[str]) -> dict | None:
@@ -120,8 +147,11 @@ def _post_following(endpoint: str, body: dict, what: str) -> dict:
             except TimeoutError:
                 pass
             try:
-                with httpx.Client(timeout=5.0) as client:
-                    seen = client.get(f"{BASE_URL}/api/progress/{job}").json()
+                if httpx.Client is _ORIG_HTTPX_CLIENT:
+                    seen = _get_http_pool().get(f"{BASE_URL}/api/progress/{job}", timeout=5.0).json()
+                else:
+                    with httpx.Client(timeout=5.0) as client:
+                        seen = client.get(f"{BASE_URL}/api/progress/{job}").json()
             except Exception:  # noqa: BLE001 — the study goes on; only its progress is unknown
                 continue
             if not seen.get("known") or not seen.get("total"):
@@ -150,7 +180,12 @@ def _post(endpoint: str, body: dict) -> dict:
         body["remember"] = False
     url = f"{BASE_URL}{endpoint}"
     try:
-        with httpx.Client(timeout=_timeout_for(endpoint)) as client:
+        timeout_s = _timeout_for(endpoint)
+        if httpx.Client is _ORIG_HTTPX_CLIENT:
+            response = _get_http_pool().post(url, json=body, timeout=timeout_s)
+            response.raise_for_status()
+            return response.json()
+        with httpx.Client(timeout=timeout_s) as client:
             response = client.post(url, json=body)
             response.raise_for_status()
             return response.json()
@@ -178,6 +213,10 @@ def _get(endpoint: str) -> dict:
     """Execute a GET request and return parsed JSON or an error dict."""
     url = f"{BASE_URL}{endpoint}"
     try:
+        if httpx.Client is _ORIG_HTTPX_CLIENT:
+            response = _get_http_pool().get(url, timeout=HTTP_TIMEOUT)
+            response.raise_for_status()
+            return response.json()
         with httpx.Client(timeout=HTTP_TIMEOUT) as client:
             response = client.get(url)
             response.raise_for_status()
@@ -221,10 +260,36 @@ def unrecorded():
         _RECORDING.reset(token)
 
 
+@contextlib.contextmanager
+def capture_results(bucket: list[tuple[str, dict]] | None = None, *, mirror: bool = True):
+    """Isolate `_record` writes to a per-turn list (ContextVar) for multi-session safety.
+    With `mirror=False`, writes go only to `bucket` without touching `_last_tool_results`
+    (used by parallel tool workers before deterministic main-thread re-insertion)."""
+    buf = [] if bucket is None else bucket
+    t1 = _TURN_RESULTS.set(buf)
+    t2 = _TURN_MIRROR.set(mirror)
+    try:
+        yield buf
+    finally:
+        _TURN_RESULTS.reset(t1)
+        _TURN_MIRROR.reset(t2)
+
+
+def current_results() -> list[tuple[str, dict]]:
+    """Return the active turn's captured results if inside `capture_results()`, else `_last_tool_results`."""
+    buf = _TURN_RESULTS.get()
+    return buf if buf is not None else _last_tool_results
+
+
 def _record(name: str, result: dict) -> dict:
-    """Append result to _last_tool_results and return it (not inside `unrecorded`)."""
+    """Append result to the active results list and return it (not inside `unrecorded`)."""
     if _RECORDING.get():
-        _last_tool_results.append((name, result))
+        with _RESULTS_LOCK:
+            buf = _TURN_RESULTS.get()
+            if buf is not None:
+                buf.append((name, result))
+            if _TURN_MIRROR.get():
+                _last_tool_results.append((name, result))
     return result
 
 
@@ -1074,7 +1139,7 @@ def compare_results(
         # infeasible OPF lists no resources, and diffing it against an RSA
         # reported every generator dropping to 0 MW.
         comparable = [
-            r for name, r in _last_tool_results
+            r for name, r in current_results()
             if name in _ALL_COMPARABLE_NAMES and _unusable_for_comparison(r) is None
         ]
         if len(comparable) < 2:
@@ -1901,7 +1966,7 @@ def look_ahead(
 
 def _tools_called() -> set[str]:
     """Tools that returned a result (not an error) so far in this question."""
-    return {name for name, result in _last_tool_results
+    return {name for name, result in current_results()
             if isinstance(result, dict) and not result.get("error") and name != "record_investigation"}
 
 
@@ -1944,7 +2009,7 @@ def record_investigation(symptom: str = "", hypotheses: list | None = None, **kw
         return unsupported
     from . import investigation_record as ir
 
-    rows, problems = ir.validate(hypotheses, _tools_called(), ir.study_factors(_last_tool_results))
+    rows, problems = ir.validate(hypotheses, _tools_called(), ir.study_factors(current_results()))
     if problems:
         return _record("record_investigation", {
             "error": "The investigation record was not accepted: " + " ".join(problems), "problems": problems})

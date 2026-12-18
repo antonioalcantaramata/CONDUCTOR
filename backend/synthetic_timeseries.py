@@ -436,20 +436,37 @@ def generate(
             [{"substation_name": "EXT_GRID", "production": 0.0, "consumption": 0.0}]
         )}
 
-    # --- Assemble measurement DataFrames ---
-    measurements: dict[str, pd.DataFrame] = {}
-    for t, ts_str in enumerate(timestamps):
-        rows = [
-            {
-                "substation_name": b.names[bus_id],
-                "production":  float(sum(cap.get(bus_id, 0.0) * alphas[shape][t]
-                                         for shape, cap in cap_by_shape.items())),
-                "consumption": float(sum(base.get(bus_id, 0.0) * load_alphas[shape][t]
-                                         for shape, base in load_by_shape.items())),
-            }
-            for bus_id in all_buses
-        ]
-        measurements[ts_str] = pd.DataFrame(rows)
+    # --- Assemble measurement DataFrames via vectorized 2D NumPy matrices ---
+    n_t = len(timestamps)
+    n_b = len(all_buses)
+    bus_names = [b.names[bus_id] for bus_id in all_buses]
+
+    if cap_by_shape:
+        cap_shapes = list(cap_by_shape.keys())
+        alpha_mat = np.column_stack([alphas[s] for s in cap_shapes])          # (T, S_gen)
+        cap_mat = np.array([[cap_by_shape[s].get(bus_id, 0.0) for bus_id in all_buses]
+                            for s in cap_shapes], dtype=np.float64)           # (S_gen, B)
+        prod_mat = alpha_mat @ cap_mat                                        # (T, B)
+    else:
+        prod_mat = np.zeros((n_t, n_b), dtype=np.float64)
+
+    if load_by_shape:
+        load_shapes_list = list(load_by_shape.keys())
+        lalpha_mat = np.column_stack([load_alphas[s] for s in load_shapes_list])  # (T, S_load)
+        load_mat = np.array([[load_by_shape[s].get(bus_id, 0.0) for bus_id in all_buses]
+                             for s in load_shapes_list], dtype=np.float64)        # (S_load, B)
+        cons_mat = lalpha_mat @ load_mat                                          # (T, B)
+    else:
+        cons_mat = np.zeros((n_t, n_b), dtype=np.float64)
+
+    measurements: dict[str, pd.DataFrame] = {
+        ts_str: pd.DataFrame({
+            "substation_name": bus_names,
+            "production": prod_mat[t],
+            "consumption": cons_mat[t],
+        })
+        for t, ts_str in enumerate(timestamps)
+    }
 
     return timestamps, measurements
 

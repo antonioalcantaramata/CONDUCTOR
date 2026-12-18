@@ -3113,25 +3113,56 @@ SCENARIO_QUERIES: dict[str, list[tuple[str, str]]] = {
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _run_memo() -> dict:
+    """Per-session, per-script-run memo table (replaces process-global `_RUN_MEMO`
+    so concurrent Streamlit sessions never share or leak state)."""
+    memo = st.session_state.get("_run_memo")
+    if not isinstance(memo, dict):
+        memo = {}
+        st.session_state["_run_memo"] = memo
+    return memo
+
+
+def _invalidate_run_memo(*keys: str) -> None:
+    memo = st.session_state.get("_run_memo")
+    if not isinstance(memo, dict):
+        return
+    if not keys:
+        memo.clear()
+    else:
+        for k in keys:
+            memo.pop(k, None)
+
+
+# Reset the per-run memo once at the start of every full script execution.
+st.session_state["_run_memo"] = {}
+
+
 def _fetch_timeline() -> dict:
-    """Fetch the measurement timeline + forecast horizon for the scrubber."""
-    import httpx
+    """Fetch the measurement timeline + forecast horizon for the scrubber (memoised per rerun)."""
+    memo = _run_memo()
+    if "timeline" in memo:
+        return memo["timeline"]
     from agent.config import BASE_URL, HTTP_TIMEOUT
     try:
-        r = httpx.get(f"{BASE_URL}/api/time/timeline", timeout=HTTP_TIMEOUT)
+        r = _tools_module._get_http_pool().get(f"{BASE_URL}/api/time/timeline", timeout=HTTP_TIMEOUT)
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+        memo["timeline"] = data
+        return data
     except Exception:
         return {"timestamps": [], "n": 0, "current_timestamp": None, "forecast": {}}
 
 
 def _jump_to_timestamp(ts: str) -> str:
     """Jump the simulation clock directly to `ts` (any direction, instant)."""
-    import httpx
     from agent.config import BASE_URL, HTTP_TIMEOUT
     try:
-        r = httpx.post(f"{BASE_URL}/api/time/advance", json={"target_timestamp": ts}, timeout=HTTP_TIMEOUT)
+        r = _tools_module._get_http_pool().post(
+            f"{BASE_URL}/api/time/advance", json={"target_timestamp": ts}, timeout=HTTP_TIMEOUT
+        )
         r.raise_for_status()
+        _invalidate_run_memo("timeline")
         return r.json().get("new_timestamp", ts)
     except Exception:
         return st.session_state.current_ts
@@ -3640,7 +3671,15 @@ def render_charts(tool_results: list) -> None:
             continue
 
         try:
-            figs = renderer(result)
+            fig_cache = st.session_state.setdefault("_fig_cache", {})
+            ckey = (tool_name, id(result))
+            if ckey in fig_cache:
+                figs = fig_cache[ckey]
+            else:
+                figs = renderer(result)
+                if len(fig_cache) >= 128:
+                    fig_cache.pop(next(iter(fig_cache)))
+                fig_cache[ckey] = figs
         except Exception:  # noqa: BLE001
             logging.getLogger(__name__).warning(
                 "Renderer for %s failed.", tool_name, exc_info=True)
@@ -3854,12 +3893,16 @@ def _render_operating_point() -> None:
 # a confirmation — but which grid a picture shows is always stated.
 # ---------------------------------------------------------------------------
 def _list_proposals() -> list[dict] | None:
-    """Every proposal, or None when the backend cannot be read."""
+    """Every proposal, or None when the backend cannot be read (memoised per rerun)."""
+    memo = _run_memo()
+    if "proposals" in memo:
+        return memo["proposals"]
     try:
-        with httpx.Client(timeout=HTTP_TIMEOUT) as client:
-            r = client.get(f"{BASE_URL}/api/proposals")
-            r.raise_for_status()
-            return r.json().get("proposals") or []
+        r = _tools_module._get_http_pool().get(f"{BASE_URL}/api/proposals", timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        out = r.json().get("proposals") or []
+        memo["proposals"] = out
+        return out
     except Exception:  # noqa: BLE001 — the card says so
         return None
 
@@ -3867,12 +3910,12 @@ def _list_proposals() -> list[dict] | None:
 def _proposal_action(path: str) -> None:
     """DELETE a proposal or one of its edits; errors are shown, not raised."""
     try:
-        with httpx.Client(timeout=HTTP_TIMEOUT) as client:
-            r = client.delete(f"{BASE_URL}{path}")
+        r = _tools_module._get_http_pool().delete(f"{BASE_URL}{path}", timeout=HTTP_TIMEOUT)
         if r.status_code >= 400:
             st.session_state._proposal_error = r.json().get("detail", r.text)
     except Exception as exc:  # noqa: BLE001
         st.session_state._proposal_error = str(exc)
+    _invalidate_run_memo("proposals", "assumptions", "settings")
 
 
 def _render_proposals() -> None:
@@ -3904,25 +3947,27 @@ def _render_proposals() -> None:
 
 
 def _fetch_assumptions() -> dict | None:
-    """The session's study assumptions from the backend, read on every run so
-    a change the agent made shows here at once. None when unreachable."""
+    """The session's study assumptions from the backend, memoised once per
+    script run in `st.session_state` so changes show at once without duplicate
+    HTTP calls. None when unreachable."""
+    memo = _run_memo()
+    if "assumptions" in memo:
+        return memo["assumptions"]
     try:
-        with httpx.Client(timeout=HTTP_TIMEOUT) as client:
-            r = client.get(f"{BASE_URL}/api/assumptions")
-            r.raise_for_status()
-            return r.json()
+        r = _tools_module._get_http_pool().get(f"{BASE_URL}/api/assumptions", timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        data = r.json()
+        memo["assumptions"] = data
+        return data
     except Exception:  # noqa: BLE001 — the setting says so
         return None
 
 
-# Read once per script run: every answer's staleness check compares with it.
-_RUN_MEMO: dict = {}
-
-
 def _settings_now() -> dict | None:
-    if "settings" not in _RUN_MEMO:
-        _RUN_MEMO["settings"] = _staleness.current(_fetch_assumptions())
-    return _RUN_MEMO["settings"]
+    memo = _run_memo()
+    if "settings" not in memo:
+        memo["settings"] = _staleness.current(_fetch_assumptions())
+    return memo["settings"]
 
 
 def _rerun_answer(question: str, why: list[str]) -> None:
@@ -3934,10 +3979,9 @@ def _rerun_answer(question: str, why: list[str]) -> None:
 def _fetch_settings() -> dict | None:
     """The session's settings as stored (GET /api/settings); None when unreachable."""
     try:
-        with httpx.Client(timeout=HTTP_TIMEOUT) as client:
-            r = client.get(f"{BASE_URL}/api/settings")
-            r.raise_for_status()
-            return r.json()
+        r = _tools_module._get_http_pool().get(f"{BASE_URL}/api/settings", timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
     except Exception:  # noqa: BLE001 — no note is better than a wrong one
         return None
 
@@ -3952,9 +3996,11 @@ def _undo_settings(idx: int) -> None:
     change = st.session_state.messages[idx].get("settings_change") or {}
     change.pop("error", None)
     try:
-        with httpx.Client(timeout=HTTP_TIMEOUT) as client:
-            r = client.post(f"{BASE_URL}/api/settings/revert",
-                            json={"before": change.get("before"), "after": change.get("after")})
+        r = _tools_module._get_http_pool().post(
+            f"{BASE_URL}/api/settings/revert",
+            json={"before": change.get("before"), "after": change.get("after")},
+            timeout=HTTP_TIMEOUT,
+        )
         if r.status_code >= 400:
             change["error"] = r.json().get("detail", r.text)
             return
@@ -3964,7 +4010,7 @@ def _undo_settings(idx: int) -> None:
             change["error"] = "Undone. These proposals no longer apply and were dropped: " + "; ".join(dropped)
     except Exception as exc:  # noqa: BLE001
         change["error"] = f"Could not undo: {exc}"
-    _RUN_MEMO.pop("settings", None)
+    _invalidate_run_memo("settings", "assumptions", "proposals")
 
 
 def _render_settings_change(msg: dict, idx: int) -> None:
@@ -5821,6 +5867,43 @@ def _render_report_download(msg: dict, key: str) -> None:
                             "share, the hypotheses tested, what backs it, the studies run, the method and its limits.")
 
 
+def _drain_pending_reading_check(msg: dict) -> bool:
+    """If an async reading check for `msg` is still running, return True; if it
+    just finished, fold its report/note onto `msg` and return False."""
+    record = msg.get("record")
+    tkey = record.get("turn_key") if isinstance(record, dict) else None
+    if not tkey:
+        return False
+    fut = _loop_module.pending_reading_check(tkey)
+    if fut is None:
+        return False
+    if not fut.done():
+        return True
+    _loop_module.pop_pending_reading_check(tkey)
+    try:
+        rep, rnote = fut.result()
+        if rnote and rnote not in (msg.get("text") or ""):
+            msg["text"] = f"{(msg.get('text') or '').rstrip()}\n\n{rnote}"
+        if rep is not None and isinstance(record, dict):
+            msg["trace"] = _trace.build(record)
+            msg.pop("evidence", None)
+            msg["attention"] = _safe_attention(record)
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).warning("Could not fold async reading check.", exc_info=True)
+    return False
+
+
+@st.fragment(run_every=1.5)
+def _poll_pending_reading_check(msg: dict, key: str) -> None:
+    if not _drain_pending_reading_check(msg):
+        st.rerun(scope="app")
+    st.markdown(
+        f'<div class="ev-reading"><span class="ev-title">Reading check{_ev_help(_READING_HELP)}</span>'
+        '<span class="ev-none">⏳ re-running studies under alternative readings…</span></div>',
+        unsafe_allow_html=True,
+    )
+
+
 def _render_evidence(msg: dict, key: str) -> None:
     """What backs this answer — one card under the answer, from its turn
     record: the claims per evidence level, anything worth checking and the
@@ -5831,11 +5914,12 @@ def _render_evidence(msg: dict, key: str) -> None:
     Describes, never certifies: a level says what kind of evidence stands
     behind a claim, not that it is true; the Limits tab says what the checks
     miss. A concern is always counted in the header, which is never collapsed."""
+    rc_pending = _drain_pending_reading_check(msg)
     ledger, reading = _evidence_of(msg)
     trace = msg.get("trace")
     judged = reading.judged if reading is not None else ()
     has_trace = trace is not None and bool(trace.steps or trace.figures or trace.concerns)
-    if not ((ledger is not None and ledger.claims) or judged or has_trace):
+    if not ((ledger is not None and ledger.claims) or judged or has_trace or rc_pending):
         return
     concerns = tuple(trace.concerns) if has_trace else ()
     with st.container(key=f"evcard_{key}"):
@@ -5867,6 +5951,9 @@ def _render_evidence(msg: dict, key: str) -> None:
                                   f'{_ev_help(_READING_HELP)}</span>'
                                   f'<span class="ev-chip ev-{state}">{icon}</span>'
                                   f'<span>{_ev_reading_line(reading)}</span></div>', unsafe_allow_html=True)
+                elif rc_pending:
+                    with left:
+                        _poll_pending_reading_check(msg, key)
                 elif studied:
                     left.markdown(f'<div class="ev-reading"><span class="ev-title">Reading check'
                                   f'{_ev_help(_READING_HELP)}</span>'
@@ -7286,15 +7373,25 @@ with _context_slot:
     _render_session_context_menu()
 
 
-with _system_tab:
+@st.fragment
+def _system_tab_fragment() -> None:
     _render_system_view()
 
-with _data_tab:
+
+@st.fragment
+def _data_tab_fragment() -> None:
     try:
         _render_data_view()
     except Exception:  # noqa: BLE001 — the viewer must never take the page down
         logging.getLogger(__name__).warning("Data view failed.", exc_info=True)
         st.caption("⚠️ The data view could not be drawn.")
+
+
+with _system_tab:
+    _system_tab_fragment()
+
+with _data_tab:
+    _data_tab_fragment()
 
 
 
@@ -7679,19 +7776,35 @@ def _process_turn(effective_input: str, work) -> None:
             # The session's settings before the answer: the note under it says
             # what the answer changed, and Undo puts exactly that back.
             settings_before = _fetch_settings()
+            stream_slot = st.empty()
+            stream_chunks: list[str] = []
+
+            def _on_text_chunk(delta: str) -> None:
+                stream_chunks.append(delta)
+                stream_slot.markdown("".join(stream_chunks) + "▌")
+
+            import inspect as _inspect
+            _turn_params = _inspect.signature(run_agent_turn).parameters
+            _supports_stream = "on_text_chunk" in _turn_params
+            _want_rc = bool(st.session_state.get("reading_check", READING_CHECK))
+            _turn_kwargs: dict = dict(
+                user_message=llm_input,
+                history=st.session_state.history,
+                # One id per conversation, so its turns group in the log;
+                # without it every turn got a fresh `id(history)`.
+                conversation_id=st.session_state.ui_conversation_id,
+                on_event=_on_event,
+                reflection=_reflection_mode(),
+                earlier_context=_earlier_context_block(),
+                reading_check="async" if (_want_rc and _supports_stream) else _want_rc,
+                deep=deep,
+            )
+            if _supports_stream:
+                _turn_kwargs["on_text_chunk"] = _on_text_chunk
+
             try:
-                final_text, updated_history = run_agent_turn(
-                    user_message=llm_input,
-                    history=st.session_state.history,
-                    # One id per conversation, so its turns group in the log;
-                    # without it every turn got a fresh `id(history)`.
-                    conversation_id=st.session_state.ui_conversation_id,
-                    on_event=_on_event,
-                    reflection=_reflection_mode(),
-                    earlier_context=_earlier_context_block(),
-                    reading_check=bool(st.session_state.get("reading_check", READING_CHECK)),
-                    deep=deep,
-                )
+                final_text, updated_history = run_agent_turn(**_turn_kwargs)
+                _invalidate_run_memo()
                 if deep_progress is not None:
                     deep_progress.finish()
                 # Persist history
@@ -7724,6 +7837,8 @@ def _process_turn(effective_input: str, work) -> None:
                 # belong on screen.
                 charts_this_turn = _dedupe_tool_results(_tools_module._last_tool_results)
                 assistant_text = final_text if final_text else "_No text response from agent._"
+                if stream_chunks:
+                    stream_slot.markdown(assistant_text)
 
                 # The audit panel is built from the turn record the loop just
                 # wrote — the same input the offline graders read, so the panel and
@@ -7790,19 +7905,8 @@ def _process_turn(effective_input: str, work) -> None:
                     st.error(str(exc))
                 st.stop()
 
-            # Render reply inside the same chat bubble
-            _render_deep_badge(st.session_state.messages[-1])
-            _render_answer_text(st.session_state.messages[-1], f"live{len(st.session_state.messages)}")
-            try:
-                _render_investigation(st.session_state.messages[-1], f"live{len(st.session_state.messages)}")
-                _render_evidence(st.session_state.messages[-1], f"live{len(st.session_state.messages)}")
-                _render_report_download(st.session_state.messages[-1], f"live{len(st.session_state.messages)}")
-            except Exception:  # noqa: BLE001
-                logging.getLogger(__name__).warning("Could not render the evidence card.", exc_info=True)
-            render_charts(charts_this_turn)
-
-    # Fold the finished turn into the main conversation history with a full app
-    # rerun. It's fast now — the answer is already computed, so nothing blocks it.
+    # Fold the finished turn into the main conversation history with a single
+    # app rerun (avoiding building all charts/evidence twice before rerunning).
     st.rerun(scope="app")
 
 

@@ -89,6 +89,7 @@ from .provenance import (
     answer_to_check,
     check_answer,
     collect_sources,
+    digit_element_names,
     is_clarifying_question,
     is_plausible_nearest,
     subject_names,
@@ -225,6 +226,7 @@ def check_draft(draft: str, record: dict) -> tuple[tuple[ClaimVerdict, ...], Pro
         answer_to_check(draft or "", record.get("tool_calls") or ()),
         collect_sources(record),
         subjects=subject_names(record),
+        ignore_names=digit_element_names(record),
     )
     findings = tuple(v for v in report.verdicts if v.status in _SURFACED)
     return findings, report

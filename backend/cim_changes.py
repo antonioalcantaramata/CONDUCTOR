@@ -915,7 +915,6 @@ def project_onto(base_net, base: dict, diff: dict, network_id: str, name: str = 
         for c, v in list(out.items()):
             if isinstance(v, tuple):
                 out[c] = base_bus(pmap.element(v[1])[1])
-        return out
         if table == "switch" and base_row:
             for c in ("bus", "element", "et"):         # what it switches is the base's (the model gives it a node)
                 out.pop(c, None)
@@ -1117,12 +1116,16 @@ def _same(old, new, column: str, table: str, idx) -> bool:
 
 
 # Columns a row the proposal adds brings even where the base's table has none: CONDUCTOR's own (its marks and
-# profile) and the OPF limits.
-_KEPT_COLUMNS = ("proposed", "profile", "profile_spec", "override", "substation_name", "loaded_name", "loaded_unit",
-                 "controllable",
-                 "min_p_mw", "max_p_mw", "min_q_mvar", "max_q_mvar", "max_loading_percent", "scale_factor",
-                 "bus_measured", "bus_moved", "_unscaled_p_mw", "_unscaled_q_mvar", "_q_from_meas", "loaded_table",
-                 "loaded_index")
+# profile, synced with cgmes_writer.CONDUCTOR_COLUMNS) and the OPF limits.
+def _kept_columns() -> tuple[str, ...]:
+    import cgmes_writer as cw
+    return tuple(dict.fromkeys((
+        *cw.CONDUCTOR_COLUMNS,
+        "controllable", "min_p_mw", "max_p_mw", "min_q_mvar", "max_q_mvar", "max_loading_percent",
+    )))
+
+
+_KEPT_COLUMNS = _kept_columns()
 
 
 

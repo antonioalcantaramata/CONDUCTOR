@@ -14,7 +14,13 @@ lower-case (`object`, `string`). Everything else — nested properties,
 
 from __future__ import annotations
 
+import copy
+import threading
 from typing import Any
+
+_JSON_SCHEMA_CACHE: dict[tuple[int, ...], list[dict]] = {}
+_JSON_SCHEMA_CACHE_LOCK = threading.Lock()
+_JSON_SCHEMA_CACHE_MAX = 32
 
 
 def _normalize(node: Any) -> Any:
@@ -49,9 +55,18 @@ def to_json_schema_tools(tools: list) -> list[dict]:
          "function": {"name": ..., "description": ..., "parameters": {...}}}
 
     The result is plain JSON-serialisable data, ready to POST to Ollama.
+    Results are cached per tuple of FunctionDeclaration identities so 36+ schemas
+    are not re-serialised on every LLM request.
     """
+    fds = function_declarations(tools)
+    cache_key = tuple(id(fd) for fd in fds)
+    with _JSON_SCHEMA_CACHE_LOCK:
+        hit = _JSON_SCHEMA_CACHE.get(cache_key)
+    if hit is not None:
+        return copy.deepcopy(hit)
+
     converted: list[dict] = []
-    for fd in function_declarations(tools):
+    for fd in fds:
         dumped = fd.model_dump(exclude_none=True)
         parameters = _normalize(
             dumped.get("parameters") or {"type": "object", "properties": {}}
@@ -66,4 +81,9 @@ def to_json_schema_tools(tools: list) -> list[dict]:
                 },
             }
         )
-    return converted
+
+    with _JSON_SCHEMA_CACHE_LOCK:
+        if len(_JSON_SCHEMA_CACHE) >= _JSON_SCHEMA_CACHE_MAX:
+            _JSON_SCHEMA_CACHE.clear()
+        _JSON_SCHEMA_CACHE[cache_key] = converted
+    return copy.deepcopy(converted)

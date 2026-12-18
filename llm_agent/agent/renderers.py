@@ -4379,13 +4379,17 @@ def render_network_map(network: NetworkMap, positions: dict, *,
 
     traces: list[go.Scatter] = []
     hover_x, hover_y, hover_text = [], [], []
-    shown_groups: set[str] = set()
+    # Batch edges sharing (group, colour, quantised width, dash) into one
+    # Scatter trace with None separators: cuts hundreds of traces down to ~6–12
+    # while preserving interactive legend toggling per group.
+    edge_batches: dict[tuple[str, str, float, str], tuple[list, list]] = {}
 
     for edge in network.edges:
         if edge.from_bus not in positions or edge.to_bus not in positions:
             continue
         x0, y0 = positions[edge.from_bus]
         x1, y1 = positions[edge.to_bus]
+        over = False
         if edge.kind == "ext_grid":
             colour, width, detail = _EXTERNAL, 3.0, "external connection"
         else:
@@ -4413,15 +4417,12 @@ def render_network_map(network: NetworkMap, positions: dict, *,
             group = f"{'transformer' if edge.kind == 'trafo' else 'line'} over its limit"
         else:
             group = _band_label(edge)
-        first = group not in shown_groups
-        shown_groups.add(group)
-
-        traces.append(go.Scatter(
-            x=[x0, x1], y=[y0, y1], mode="lines", hoverinfo="skip",
-            legendgroup=group, showlegend=first, name=group,
-            line=dict(color=colour, width=width,
-                      dash="dot" if edge.kind == "trafo" else "solid"),
-        ))
+        dash = "dot" if edge.kind == "trafo" else "solid"
+        q_width = round(width * 2.0) / 2.0
+        bkey = (group, colour, q_width, dash)
+        bx, by = edge_batches.setdefault(bkey, ([], []))
+        bx.extend((x0, x1, None))
+        by.extend((y0, y1, None))
         # A two-point line answers the cursor only at its endpoints, so
         # hovering the middle of a branch did nothing at all.
         label = (f"<b>{edge.name}</b><br>{edge.kind} · {detail}"
@@ -4430,6 +4431,16 @@ def render_network_map(network: NetworkMap, positions: dict, *,
             hover_x.append(x0 + (x1 - x0) * fraction)
             hover_y.append(y0 + (y1 - y0) * fraction)
             hover_text.append(label)
+
+    shown_groups: set[str] = set()
+    for (group, colour, q_width, dash), (bx, by) in edge_batches.items():
+        first = group not in shown_groups
+        shown_groups.add(group)
+        traces.append(go.Scatter(
+            x=bx, y=by, mode="lines", hoverinfo="skip",
+            legendgroup=group, showlegend=first, name=group,
+            line=dict(color=colour, width=q_width, dash=dash),
+        ))
 
     if hover_x:
         traces.append(go.Scatter(

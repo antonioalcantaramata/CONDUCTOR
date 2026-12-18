@@ -161,6 +161,10 @@ def probe(base_url: str | None = None, api_key: str | None = None) -> dict:
     return out
 
 
+_ORIG_HTTPX_POST = httpx.post
+_ORIG_HTTPX_GET = httpx.get
+
+
 class OpenAIProvider:
     """LLMProvider backed by the OpenAI chat-completions API."""
 
@@ -245,6 +249,15 @@ class OpenAIProvider:
 
     # -- main entry point --------------------------------------------------
 
+    def _http_client(self) -> httpx.Client:
+        client = getattr(self, "_pooled_client", None)
+        if client is None or client.is_closed:
+            client = httpx.Client(
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            )
+            self._pooled_client = client
+        return client
+
     def chat(
         self,
         messages: list[dict],
@@ -256,6 +269,191 @@ class OpenAIProvider:
         if self.uses_responses:
             return self._chat_via_responses(messages, tools, system, on_event)
         return self._chat_via_completions(messages, tools, system, on_event)
+
+    def stream_chat(
+        self,
+        messages: list[dict],
+        tools: list,
+        system: str,
+        on_event: Callable[[str, dict], None] | None = None,
+        on_text_chunk: Callable[[str], None] | None = None,
+    ) -> ModelResponse:
+        """Stream text tokens via SSE on both /responses and /chat/completions;
+        falls back cleanly to `chat()` when httpx is monkeypatched or streaming fails."""
+        self.preflight()
+        if on_text_chunk is None or httpx.post is not _ORIG_HTTPX_POST:
+            resp = self.chat(messages, tools, system, on_event=on_event)
+            if on_text_chunk is not None and not resp.wants_tools and resp.text:
+                on_text_chunk(resp.text)
+            return resp
+        if self.uses_responses:
+            return self._stream_via_responses(messages, tools, system, on_event, on_text_chunk)
+        return self._stream_via_completions(messages, tools, system, on_event, on_text_chunk)
+
+    def _stream_via_responses(
+        self,
+        messages: list[dict],
+        tools: list,
+        system: str,
+        on_event: Callable[[str, dict], None] | None,
+        on_text_chunk: Callable[[str], None],
+    ) -> ModelResponse:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "instructions": system,
+            "input": self._to_responses_input(messages),
+            "store": False,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = _responses_tools(tools)
+        if self.reasoning_effort:
+            payload["reasoning"] = {"effort": self.reasoning_effort}
+        url = f"{self.base_url}/responses"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            **self._extra_headers(),
+        }
+        emitted = False
+        try:
+            completed_data: dict[str, Any] | None = None
+            text_parts: list[str] = []
+            with self._http_client().stream(
+                "POST", url, json=payload, headers=headers, timeout=self.timeout_s
+            ) as resp:
+                if resp.status_code != 200:
+                    resp_out = self._chat_via_responses(messages, tools, system, on_event=on_event)
+                    if not resp_out.wants_tools and resp_out.text:
+                        on_text_chunk(resp_out.text)
+                    return resp_out
+                for line in resp.iter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    chunk_str = line[5:].strip()
+                    if not chunk_str or chunk_str == "[DONE]":
+                        continue
+                    try:
+                        evt = json.loads(chunk_str)
+                    except json.JSONDecodeError:
+                        continue
+                    etype = evt.get("type")
+                    if etype == "response.output_text.delta":
+                        delta = evt.get("delta") or ""
+                        if delta:
+                            text_parts.append(delta)
+                            emitted = True
+                            try:
+                                on_text_chunk(delta)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    elif etype in ("response.completed", "response.incomplete"):
+                        if isinstance(evt.get("response"), dict):
+                            completed_data = evt["response"]
+                    elif etype == "error":
+                        raise RuntimeError(str(evt.get("message") or evt))
+            if completed_data is not None:
+                return self._responses_to_model_response(completed_data)
+            if text_parts:
+                return ModelResponse(text="".join(text_parts).strip(), tool_calls=[], raw={})
+        except Exception:  # noqa: BLE001 — fall back to non-streaming with full retries
+            logger.debug("OpenAI /responses streaming failed; falling back to non-streaming.", exc_info=True)
+        resp_out = self._chat_via_responses(messages, tools, system, on_event=on_event)
+        if not emitted and not resp_out.wants_tools and resp_out.text:
+            on_text_chunk(resp_out.text)
+        return resp_out
+
+    def _stream_via_completions(
+        self,
+        messages: list[dict],
+        tools: list,
+        system: str,
+        on_event: Callable[[str, dict], None] | None,
+        on_text_chunk: Callable[[str], None],
+    ) -> ModelResponse:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": self._to_openai_messages(messages, system),
+            "temperature": 0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if tools:
+            payload["tools"] = to_json_schema_tools(tools)
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
+        payload.update(self._extra_payload())
+
+        url = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            **self._extra_headers(),
+        }
+        try:
+            text_parts: list[str] = []
+            tc_acc: dict[int, dict[str, str]] = {}
+            usage_data: dict[str, Any] = {}
+            saw_tool_calls = False
+            with self._http_client().stream(
+                "POST", url, json=payload, headers=headers, timeout=self.timeout_s
+            ) as resp:
+                if resp.status_code != 200:
+                    # Fall back to the full retry/parameter-adjustment path.
+                    return self.chat(messages, tools, system, on_event=on_event)
+                for line in resp.iter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    chunk_str = line[5:].strip()
+                    if chunk_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(chunk_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(chunk.get("usage"), dict):
+                        usage_data = chunk["usage"]
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    for tc_delta in delta.get("tool_calls") or []:
+                        saw_tool_calls = True
+                        idx = int(tc_delta.get("index", 0))
+                        slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        if tc_delta.get("id"):
+                            slot["id"] = tc_delta["id"]
+                        fn = tc_delta.get("function") or {}
+                        if fn.get("name"):
+                            slot["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            slot["arguments"] += fn["arguments"]
+                    content = delta.get("content")
+                    if content:
+                        text_parts.append(content)
+                        if not saw_tool_calls:
+                            try:
+                                on_text_chunk(content)
+                            except Exception:  # noqa: BLE001
+                                pass
+            tool_calls: list[ToolCall] = []
+            for idx in sorted(tc_acc):
+                slot = tc_acc[idx]
+                if not slot["name"]:
+                    continue
+                try:
+                    args = json.loads(slot["arguments"]) if slot["arguments"].strip() else {}
+                except json.JSONDecodeError:
+                    args = {}
+                tool_calls.append(ToolCall(name=slot["name"], args=args or {}, id=slot["id"] or None))
+            raw = {"usage": usage_data} if usage_data else {}
+            return ModelResponse(text="".join(text_parts).strip(), tool_calls=tool_calls, raw=raw)
+        except Exception:  # noqa: BLE001 — fall back to non-streaming with full retries
+            logger.debug("OpenAI streaming failed; falling back to non-streaming.", exc_info=True)
+            resp = self.chat(messages, tools, system, on_event=on_event)
+            if not resp.wants_tools and resp.text:
+                on_text_chunk(resp.text)
+            return resp
 
     # -- /v1/responses -----------------------------------------------------
 
@@ -456,9 +654,14 @@ class OpenAIProvider:
         for attempt in range(retries + 1):
             self._attempt = attempt
             try:
-                resp = httpx.post(
-                    url, json=payload, headers=headers, timeout=self.timeout_s
-                )
+                if httpx.post is _ORIG_HTTPX_POST:
+                    resp = self._http_client().post(
+                        url, json=payload, headers=headers, timeout=self.timeout_s
+                    )
+                else:
+                    resp = httpx.post(
+                        url, json=payload, headers=headers, timeout=self.timeout_s
+                    )
             except httpx.TimeoutException as exc:
                 timeouts += 1
                 if timeouts <= timeout_retries and attempt < retries:

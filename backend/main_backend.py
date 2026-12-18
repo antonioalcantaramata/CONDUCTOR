@@ -488,9 +488,84 @@ def solve_constrained_slack_scenario(model_opt, max_slack_mw: float, slack_q_max
         itself raised an exception. Check
         ``results.solver.termination_condition`` for optimality.
     """
-    from pyomo.environ import SolverFactory
+    from pyomo.environ import SolverFactory, value as _pv
+
+    # Record whether generators were fixed (Fold 1) before _cap_exchange unfixes them.
+    _was_fold1 = any(model_opt.Pg_new[g].fixed for g in model_opt.G
+                     if not (fixed_setpoints and g in fixed_setpoints))
 
     _cap_exchange(model_opt, max_slack_mw, slack_q_max_mvar, fixed_setpoints)
+    # Skip redundant 3rd IPOPT solve when the already-optimal unconstrained dispatch
+    # satisfies every tightened exchange bound, generator bound, PF cone, and pinned setpoint.
+    _tol = 1e-5
+    _already_feasible = True
+    try:
+        for e in model_opt.Ext:
+            for var in (model_opt.Pext[e], model_opt.Qext[e]):
+                v = _pv(var)
+                if v is None or not math.isfinite(float(v)):
+                    _already_feasible = False
+                    break
+                if var.lb is not None and float(v) < float(var.lb) - _tol:
+                    _already_feasible = False
+                    break
+                if var.ub is not None and float(v) > float(var.ub) + _tol:
+                    _already_feasible = False
+                    break
+            if not _already_feasible:
+                break
+        if _already_feasible and _was_fold1:
+            # Fold 1 solved with generators fixed; verify they also satisfy their unfixed
+            # bounds, condenser Q limits (strictly interior so barrier behavior matches),
+            # and PF cone before skipping the unfixed re-solve.
+            for g in model_opt.G:
+                for var in (model_opt.Pg_new[g], model_opt.Qg_new[g]):
+                    v = _pv(var)
+                    if v is None or not math.isfinite(float(v)):
+                        _already_feasible = False
+                        break
+                    if var.lb is not None and float(v) < float(var.lb) - _tol:
+                        _already_feasible = False
+                        break
+                    if var.ub is not None and float(v) > float(var.ub) + _tol:
+                        _already_feasible = False
+                        break
+                if not _already_feasible:
+                    break
+            if _already_feasible and hasattr(model_opt, "CondSet"):
+                for g in model_opt.CondSet:
+                    qv = float(_pv(model_opt.Qg_new[g]))
+                    qlo = float(_pv(model_opt.Qg_cond_min[g]))
+                    qhi = float(_pv(model_opt.Qg_cond_max[g]))
+                    if qv <= qlo + 1e-3 or qv >= qhi - 1e-3:
+                        _already_feasible = False
+                        break
+            if _already_feasible and hasattr(model_opt, "PF_cone"):
+                for g in model_opt.PF_set:
+                    con = model_opt.PF_cone[g]
+                    if con.active and con.upper is not None:
+                        if float(_pv(con.body)) > float(_pv(con.upper)) + _tol:
+                            _already_feasible = False
+                            break
+        if _already_feasible and fixed_setpoints:
+            for _name, _mw in fixed_setpoints.items():
+                if _name in model_opt.G:
+                    if abs(float(_pv(model_opt.Pg_new[_name])) - float(_mw)) > _tol:
+                        _already_feasible = False
+                        break
+                elif _name in model_opt.Ext:
+                    if abs(float(_pv(model_opt.Pext[_name])) - float(_mw)) > _tol:
+                        _already_feasible = False
+                        break
+    except Exception:  # noqa: BLE001
+        _already_feasible = False
+
+    if _already_feasible:
+        import types as _types
+        return _types.SimpleNamespace(
+            solver=_types.SimpleNamespace(termination_condition=TerminationCondition.optimal)
+        ), model_opt
+
     try:
         results = SolverFactory('ipopt').solve(model_opt, tee=False)
     except Exception:
@@ -761,6 +836,48 @@ def _restore_option_sets() -> None:
     app_data["option_set_counter"] = max(int(entry.get("counter") or 0), app_data.get("option_set_counter", 0))
 
 
+class _LazyDerivedCim(dict):
+    """Derived CGMES entry whose zip package and CimModel are materialized lazily
+    only when `model` or `package` is first accessed (export, diff, or model view)."""
+
+    def __init__(self, fingerprint: str, net_ref):
+        super().__init__(fingerprint=fingerprint, derived=True, round_trip=None)
+        self._net_ref = net_ref
+        self._materialized = False
+
+    def _materialize(self) -> None:
+        if self._materialized:
+            return
+        self._materialized = True
+        try:
+            import io as _io
+            from datetime import datetime, timezone
+
+            import cgmes_writer
+            import cim_model
+            net = self._net_ref
+            created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            pkg = cgmes_writer.package(net, str(super().__getitem__("fingerprint")),
+                                       name=str(getattr(net, "name", "") or "network"), created=created)
+            model = cim_model.CimModel.read(_io.BytesIO(pkg))
+            super().__setitem__("package", pkg)
+            super().__setitem__("model", model)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[cim] The network could not be written as CGMES ({exc}).")
+            super().__setitem__("package", None)
+            super().__setitem__("model", None)
+
+    def __getitem__(self, key):
+        if key in ("model", "package") and not self._materialized:
+            self._materialize()
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if key in ("model", "package") and not self._materialized:
+            self._materialize()
+        return super().get(key, default)
+
+
 def _remember_loaded(net, cim_source: str | None = None) -> None:
     """The network as loaded: the reference every generator model is applied
     to (generators.py), and the identity the saved assumptions are keyed to.
@@ -775,7 +892,7 @@ def _remember_loaded(net, cim_source: str | None = None) -> None:
     if cim_source:
         try:
             import cim_model
-            model = cim_model.CimModel.read(cim_source)
+            model = cim_model.CimModel.read_cached(cim_source)
             app_data["cim_model"] = {"fingerprint": app_data["loaded_fingerprint"], "model": model,
                                      "source": cim_source, "solved": _solved_state_check(net, model)}
             # Its differences name the model's own parts (cim_changes.own_ids).
@@ -785,24 +902,9 @@ def _remember_loaded(net, cim_source: str | None = None) -> None:
         except Exception as exc:  # noqa: BLE001 — the layer then reads pandapower's copy, as before
             print(f"[cim] The CGMES model could not be kept ({exc}); the layer reads pandapower's copy.")
     else:
-        # Any other network gets a CIM model too, written as CGMES from its data (cgmes_writer): derived, so the
-        # layer never takes it for a model's own statement; it is what the network is exported and given to other
-        # tools as. Whether it reads back the same (cim_adapter.round_trip) is checked on demand.
-        try:
-            import io as _io
-            from datetime import datetime, timezone
-
-            import cgmes_writer
-            import cim_model
-            created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            package = cgmes_writer.package(net, str(app_data["loaded_fingerprint"]),
-                                           name=str(getattr(net, "name", "") or "network"), created=created)
-            model = cim_model.CimModel.read(_io.BytesIO(package))
-            app_data["cim_model"] = {"fingerprint": app_data["loaded_fingerprint"], "model": model, "derived": True,
-                                     "package": package, "round_trip": None}
-            print(f"[cim] Written as CGMES from its data: {model.summary()['objects']} objects.")
-        except Exception as exc:  # noqa: BLE001 — the network works as before, without a CIM model of its own
-            print(f"[cim] The network could not be written as CGMES ({exc}).")
+        # Any other network gets a derived CGMES model lazily on first export or model inspection,
+        # avoiding eager XML serialization + re-parse on every startup/network load.
+        app_data["cim_model"] = _LazyDerivedCim(app_data["loaded_fingerprint"], app_data["net_loaded"])
     app_data["generator_model"] = {}
     app_data["_saved_operator"] = None
     app_data["unit_costs"] = {}
@@ -1367,7 +1469,16 @@ def _cap_to_resource(net) -> None:
             tbl.at[i, "min_p_mw"] = 0.0
 
 
-_MOMENTS_KEPT = 512
+_MOMENTS_KEPT = 4096
+_MOMENTS_LOCK = threading.Lock()
+
+
+def _hash_meas_df(meas: pd.DataFrame) -> str:
+    """Fast content hash for a tick measurement DataFrame."""
+    try:
+        return hashlib.sha1(pd.util.hash_pandas_object(meas, index=True).values.tobytes()).hexdigest()
+    except TypeError:
+        return hashlib.sha1(pd.util.hash_pandas_object(meas.astype(str), index=True).values.tobytes()).hexdigest()
 
 
 def _moment_onto(net, meas, ts: str, subs: list, pf: float):
@@ -1380,19 +1491,26 @@ def _moment_onto(net, meas, ts: str, subs: list, pf: float):
     sig = op.signature(net)
     if sig is None:
         return op.allocate(net, meas, subs, pf)[0]
-    content = hashlib.sha1(pd.util.hash_pandas_object(meas.astype(str), index=True).values.tobytes()).hexdigest()
+    content = _hash_meas_df(meas)
     key = (sig, content, ts, round(float(pf), 6), hashlib.sha1(repr(list(subs)).encode()).hexdigest())
-    cache = app_data.get("_moments")
-    if not isinstance(cache, collections.OrderedDict):
-        cache = app_data["_moments"] = collections.OrderedDict()
     nid = str(app_data.get("loaded_fingerprint") or "local")
-    moment = cache.get(key)
+    with _MOMENTS_LOCK:
+        cache = app_data.get("_moments")
+        if not isinstance(cache, collections.OrderedDict):
+            cache = app_data["_moments"] = collections.OrderedDict()
+        moment = cache.get(key)
+        if moment is not None:
+            cache.move_to_end(key)
     if moment is None:
-        moment = cache[key] = op.compute(net, meas, subs, pf, nid)
-        while len(cache) > _MOMENTS_KEPT:
-            cache.popitem(last=False)
-    else:
-        cache.move_to_end(key)
+        moment = op.compute(net, meas, subs, pf, nid)
+        with _MOMENTS_LOCK:
+            cache = app_data.get("_moments")
+            if not isinstance(cache, collections.OrderedDict):
+                cache = app_data["_moments"] = collections.OrderedDict()
+            cache[key] = moment
+            cache.move_to_end(key)
+            while len(cache) > _MOMENTS_KEPT:
+                cache.popitem(last=False)
     op.apply(net, moment, meas, subs, nid)
     return net
 
@@ -4141,17 +4259,18 @@ async def network_semantics(network: str | None = None, about: str | None = None
         out["solved_state"] = _cim_solved() or {"note": "The model has no solved state (SV profile) to compare."}
     elif about == "model" and (_cim_kept() or {}).get("derived"):
         kept = _cim_kept()
-        trip = _cim_round_trip() or {}
-        out = {"about": "model", "derived": True, "version": kept["model"].version,
-               "objects": kept["model"].summary()["objects"],
-               "round_trip": {k: trip.get(k) for k in ("matches", "compared", "max_diff", "worst", "n_missing",
-                                                       "tolerance", "note") if k in trip},
-               "losses": trip.get("losses") or [],
-               "note": "The network did not come as CIM: CONDUCTOR wrote it as CGMES (EQ, SSH, TP) from its data, "
-                       "each element by the CIM layer's mRID. round_trip: read back by pandapower's CIM converter "
-                       "(with what CGMES has no place for put back by mRID), the same power flow element by element? "
-                       "losses: what the CGMES cannot carry. The layer's facts stay the network's own (stated, named, "
-                       "inferred), not the written model's. Export: GET /api/network/cim/package."}
+        if kept and kept.get("model") is not None:
+            trip = _cim_round_trip() or {}
+            out = {"about": "model", "derived": True, "version": kept["model"].version,
+                   "objects": kept["model"].summary()["objects"],
+                   "round_trip": {k: trip.get(k) for k in ("matches", "compared", "max_diff", "worst", "n_missing",
+                                                           "tolerance", "note") if k in trip},
+                   "losses": trip.get("losses") or [],
+                   "note": "The network did not come as CIM: CONDUCTOR wrote it as CGMES (EQ, SSH, TP) from its data, "
+                           "each element by the CIM layer's mRID. round_trip: read back by pandapower's CIM converter "
+                           "(with what CGMES has no place for put back by mRID), the same power flow element by element? "
+                           "losses: what the CGMES cannot carry. The layer's facts stay the network's own (stated, named, "
+                           "inferred), not the written model's. Export: GET /api/network/cim/package."}
     if about == "summary":
         out["studies_use_semantic_layer"] = studies_use_semantic_layer()
     # Demands are the current moment's: say which moment.
@@ -7535,6 +7654,26 @@ async def compute_historical_risk(request: HistoricalRiskRequest):
     }
 
 
+def _fast_runpp(net, *, recycle_pq: bool = False) -> None:
+    """Fast AC power flow using warm-start (`init='results'`) and optional Ybus/ppc
+    recycling (`recycle_pq=True`, valid when only load/sgen P/Q changed), falling
+    back transparently to a cold `init='auto'` solve if warm-start fails."""
+    has_state = (getattr(net, "converged", False)
+                 and getattr(net, "_ppc", None) is not None
+                 and not net.res_bus.empty)
+    if has_state:
+        try:
+            if recycle_pq:
+                pp.runpp(net, algorithm="nr", init="results",
+                         recycle={"trafo": False, "bus_pq": True, "gen": False}, numba=False)
+            else:
+                pp.runpp(net, algorithm="nr", init="results", numba=False)
+            return
+        except Exception:  # noqa: BLE001 — fall back to cold start
+            pass
+    pp.runpp(net, algorithm="nr", numba=False)
+
+
 @app.post("/api/rsa/worst_case")
 @_off_event_loop
 async def worst_case_scan(request: WorstCaseRequest):
@@ -7592,31 +7731,34 @@ async def worst_case_scan(request: WorstCaseRequest):
     # without trace — and a tick that does not converge is often the voltage
     # collapse the scan is looking for. They are now reported.
     non_converged: list[str] = []
+    base_net_ref = _net_for(request)
+    net_work = copy.deepcopy(base_net_ref)
     for idx in indices:
         ts = timestamps[idx]
         try:
-            net_copy = copy.deepcopy(_net_for(request))
             meas = prepare_measurement_df(dataset[ts])
-            net_copy, _ = _assign_tick(net_copy, meas, ts, dataset)
-            pp.runpp(net_copy, algorithm="nr", numba=False)
+            net_work, _ = _assign_tick(net_work, meas, ts, dataset)
+            _fast_runpp(net_work, recycle_pq=False)
         except HTTPException:
             raise  # a request error (unknown network, profile) is not a non-converged tick
         except Exception:
             non_converged.append(ts)
+            net_work = copy.deepcopy(base_net_ref)
             continue
 
-        vm_series = net_copy.res_bus["vm_pu"]
-        bus_in_service = net_copy.bus.get("in_service", pd.Series(True, index=net_copy.bus.index))
+        vm_series = net_work.res_bus["vm_pu"]
+        bus_in_service = net_work.bus.get("in_service", pd.Series(True, index=net_work.bus.index))
         active_mask = bus_in_service.reindex(vm_series.index).fillna(True).astype(bool)
         vm = _finite_array(vm_series.loc[active_mask].values)
-        line_load = _finite_array(net_copy.res_line.get("loading_percent", pd.Series(dtype=float)).values)
-        trafo_load = _finite_array(net_copy.res_trafo.get("loading_percent", pd.Series(dtype=float)).values)
+        line_load = _finite_array(net_work.res_line.get("loading_percent", pd.Series(dtype=float)).values)
+        trafo_load = _finite_array(net_work.res_trafo.get("loading_percent", pd.Series(dtype=float)).values)
         # Total import: every external grid, not the first one only.
-        slack_mw = _safe_float(net_copy.res_ext_grid["p_mw"].sum()) if len(net_copy.res_ext_grid) else None
+        slack_mw = _safe_float(net_work.res_ext_grid["p_mw"].sum()) if len(net_work.res_ext_grid) else None
 
         # Skip timestamps that produce unusable metrics (typically islanding/non-converged residue).
         if vm.size == 0:
             non_converged.append(ts)
+            net_work = copy.deepcopy(base_net_ref)
             continue
 
         v_viol = int(((vm < vlo - _LIMIT_TOL) | (vm > vhi + _LIMIT_TOL)).sum())
@@ -7708,49 +7850,81 @@ def _scan_one_scenario(
     # without trace — and a tick that does not converge is often the voltage
     # collapse the scan is looking for. They are now reported.
     non_converged: list[str] = []
+    net_copy = copy.deepcopy(net)
+    bus_names = {int(i): _bus_display_name(net_copy, int(i)) for i in net_copy.bus.index}
+    line_names = {int(i): _line_display_name(net_copy, int(i)) for i in net_copy.line.index}
+    trafo_names = {int(i): _trafo_display_name(net_copy, int(i)) for i in net_copy.trafo.index}
+    v_hi_lim = vm_upper_pu + _LIMIT_TOL
+    v_lo_lim = vm_lower_pu - _LIMIT_TOL
+    l_lim = max_line_loading_pct + _LIMIT_TOL
+    t_lim = max_trafo_loading_pct + _LIMIT_TOL
+
     for idx in indices:
         ts = timestamps[idx]
         try:
-            net_copy = copy.deepcopy(net)
             meas = prepare_measurement_df(measurements[ts])
             net_copy, _ = _assign_tick(net_copy, meas, ts, measurements, subs=substations_list)
             if load_scaling_factor != 1.0:
                 _scale_loads(net_copy, load_scaling_factor)
             if sgen_scale != 1.0:
                 _scale_renewables(net_copy, sgen_scale, renewable_rows or [])
-            pp.runpp(net_copy, algorithm="nr", numba=False)
+            _fast_runpp(net_copy, recycle_pq=False)
         except HTTPException:
             raise  # a request error (unknown network, profile) is not a non-converged tick
         except Exception:
             non_converged.append(ts)
+            net_copy = copy.deepcopy(net)
             continue
 
-        # ---- count violations and track which elements violated ------------
+        # ---- vectorized violation extraction -------------------------------
         viol = 0
         tick_buses: list[str] = []
         tick_lines: list[str] = []
         tick_trafos: list[str] = []
-        for bus_idx, row in net_copy.res_bus.iterrows():
-            if row["vm_pu"] > vm_upper_pu + _LIMIT_TOL or row["vm_pu"] < vm_lower_pu - _LIMIT_TOL:
+
+        vm_arr = net_copy.res_bus["vm_pu"].to_numpy(dtype=np.float64, copy=False)
+        b_idx_arr = net_copy.res_bus.index.to_numpy()
+        b_mask = (vm_arr > v_hi_lim) | (vm_arr < v_lo_lim)
+        if np.any(b_mask):
+            seen_b: set[str] = set()
+            for bus_idx in b_idx_arr[b_mask]:
                 viol += 1
-                name = _bus_display_name(net_copy, int(bus_idx))
-                if name not in tick_buses:  # a tick count, once per name
+                name = bus_names.get(int(bus_idx)) or _bus_display_name(net_copy, int(bus_idx))
+                if name not in seen_b:
+                    seen_b.add(name)
                     bus_viol_counts[name] = bus_viol_counts.get(name, 0) + 1
                 tick_buses.append(name)
-        for line_idx, row in net_copy.res_line.iterrows():
-            if row["loading_percent"] > max_line_loading_pct + _LIMIT_TOL:
-                viol += 1
-                name = _line_display_name(net_copy, int(line_idx))
-                if name not in tick_lines:  # a tick count, once per name
-                    line_viol_counts[name] = line_viol_counts.get(name, 0) + 1
-                tick_lines.append(name)
-        for trafo_idx, row in net_copy.res_trafo.iterrows():
-            if row["loading_percent"] > max_trafo_loading_pct + _LIMIT_TOL:
-                viol += 1
-                name = _trafo_display_name(net_copy, int(trafo_idx))
-                if name not in tick_trafos:  # a tick count, once per name
-                    trafo_viol_counts[name] = trafo_viol_counts.get(name, 0) + 1
-                tick_trafos.append(name)
+
+        if not net_copy.res_line.empty:
+            ll_arr = net_copy.res_line["loading_percent"].to_numpy(dtype=np.float64, copy=False)
+            l_idx_arr = net_copy.res_line.index.to_numpy()
+            l_mask = ll_arr > l_lim
+            if np.any(l_mask):
+                seen_l: set[str] = set()
+                for line_idx in l_idx_arr[l_mask]:
+                    viol += 1
+                    name = line_names.get(int(line_idx)) or _line_display_name(net_copy, int(line_idx))
+                    if name not in seen_l:
+                        seen_l.add(name)
+                        line_viol_counts[name] = line_viol_counts.get(name, 0) + 1
+                    tick_lines.append(name)
+            max_ll = round(float(np.nanmax(ll_arr)), 2)
+        else:
+            max_ll = 0.0
+
+        if not net_copy.res_trafo.empty:
+            tl_arr = net_copy.res_trafo["loading_percent"].to_numpy(dtype=np.float64, copy=False)
+            t_idx_arr = net_copy.res_trafo.index.to_numpy()
+            t_mask = tl_arr > t_lim
+            if np.any(t_mask):
+                seen_t: set[str] = set()
+                for trafo_idx in t_idx_arr[t_mask]:
+                    viol += 1
+                    name = trafo_names.get(int(trafo_idx)) or _trafo_display_name(net_copy, int(trafo_idx))
+                    if name not in seen_t:
+                        seen_t.add(name)
+                        trafo_viol_counts[name] = trafo_viol_counts.get(name, 0) + 1
+                    tick_trafos.append(name)
 
         if tick_buses or tick_lines or tick_trafos:
             violations_per_tick.append({
@@ -7764,12 +7938,9 @@ def _scan_one_scenario(
         out_timestamps.append(ts)
         series["violations"].append(viol)
         series["slack_import_mw"].append(round(slack_mw, 4))
-        series["max_vm_pu"].append(round(float(net_copy.res_bus["vm_pu"].max()), 5))
-        series["min_vm_pu"].append(round(float(net_copy.res_bus["vm_pu"].min()), 5))
-        series["max_line_loading_pct"].append(
-            round(float(net_copy.res_line["loading_percent"].max()), 2)
-            if not net_copy.res_line.empty else 0.0
-        )
+        series["max_vm_pu"].append(round(float(np.nanmax(vm_arr)), 5))
+        series["min_vm_pu"].append(round(float(np.nanmin(vm_arr)), 5))
+        series["max_line_loading_pct"].append(max_ll)
 
     total_viol = sum(series["violations"])
     worst_ts = None
@@ -7960,6 +8131,9 @@ def _run_probabilistic_sample(
     }
 
 
+_DEFAULT_RUN_PROBABILISTIC_SAMPLE = _run_probabilistic_sample
+
+
 def _run_envelope_point(
     p_mw: float,
     q_mvar: float,
@@ -7969,13 +8143,19 @@ def _run_envelope_point(
     vm_lower: float,
     max_line: float,
     max_trafo: float,
+    *,
+    in_place: bool = False,
 ) -> dict:
-    """Run one power flow for the (P, Q) grid sweep. Thread-safe — deep-copies net_base."""
-    _net = copy.deepcopy(net_base)
+    """Run one power flow for the (P, Q) grid sweep. When `in_place=True`, reuses
+    `net_base` with warm-start + PQ recycling (worker-local copy)."""
+    _net = net_base if in_place else copy.deepcopy(net_base)
     _net.sgen.at[sgen_idx, "p_mw"] = p_mw
     _net.sgen.at[sgen_idx, "q_mvar"] = q_mvar
     try:
-        pp.runpp(_net, algorithm="nr", numba=False)
+        if in_place:
+            _fast_runpp(_net, recycle_pq=True)
+        else:
+            pp.runpp(_net, algorithm="nr", numba=False)
     except Exception:
         return {
             "p_mw": round(p_mw, 5), "q_mvar": round(q_mvar, 5),
@@ -8108,22 +8288,108 @@ async def probabilistic_rsa(request: ProbabilisticRSARequest):
     else:
         load_mults = sp_norm.ppf(unit_samples[:, 1], loc=1.0, scale=request.load_sigma).clip(0.01, 3.0)
 
-    # Run all samples in parallel
+    # Pre-solve net_base once so worker-local copies warm-start & recycle Ybus/ppc.
+    try:
+        pp.runpp(net_base, algorithm="nr", numba=False)
+    except Exception:  # noqa: BLE001
+        pass
+
+    bus_names_mc = {int(i): _bus_display_name(net_base, int(i)) for i in net_base.bus.index}
+    line_names_mc = {int(i): _line_display_name(net_base, int(i)) for i in net_base.line.index}
+    trafo_names_mc = {int(i): _trafo_display_name(net_base, int(i)) for i in net_base.trafo.index}
+    load_p0 = net_base.load["p_mw"].to_numpy(dtype=np.float64, copy=True) if len(net_base.load) else None
+    load_q0 = net_base.load["q_mvar"].to_numpy(dtype=np.float64, copy=True) if len(net_base.load) else None
+    v_hi_mc = request.vm_upper_pu + _LIMIT_TOL
+    v_lo_mc = request.vm_lower_pu - _LIMIT_TOL
+    l_lim_mc = request.max_line_loading_pct + _LIMIT_TOL
+    t_lim_mc = request.max_trafo_loading_pct + _LIMIT_TOL
+
+    def _run_mc_chunk(indices_chunk: list[int]) -> list[tuple[int, dict | None]]:
+        net_work = copy.deepcopy(net_base)
+        has_sgen = len(net_work.sgen.index) > 0
+        has_load = load_p0 is not None and len(net_work.load.index) > 0
+        out_chunk: list[tuple[int, dict | None]] = []
+        for i in indices_chunk:
+            try:
+                if has_sgen:
+                    sm_vec = np.where(renewable_mask, float(sgen_mults[i]), 1.0)
+                    xi = np.clip(sgen_p_base * sm_vec, 0.0, sgen_p_max)
+                    net_work.sgen["p_mw"] = np.minimum(sgen_p_ceiling, xi)
+                if has_load:
+                    lm = float(load_mults[i])
+                    net_work.load["p_mw"] = load_p0 * lm
+                    net_work.load["q_mvar"] = load_q0 * lm
+                _fast_runpp(net_work, recycle_pq=True)
+            except Exception:
+                net_work = copy.deepcopy(net_base)
+                out_chunk.append((i, None))
+                continue
+
+            vm_arr = net_work.res_bus["vm_pu"].to_numpy(dtype=np.float64, copy=False)
+            b_idx_arr = net_work.res_bus.index.to_numpy()
+            viol_buses: list[str] = []
+            bus_vm: dict[str, float] = {}
+            excluded_buses: list[str] = []
+            for b_i, vm in zip(b_idx_arr, vm_arr):
+                bi = int(b_i)
+                name = bus_names_mc[bi]
+                vm_f = float(vm)
+                if not math.isfinite(vm_f):
+                    excluded_buses.append(name)
+                    continue
+                bus_vm[name] = round(vm_f, 5)
+                if vm_f > v_hi_mc or vm_f < v_lo_mc:
+                    viol_buses.append(name)
+
+            viol_lines: list[str] = []
+            if not net_work.res_line.empty:
+                ll_arr = net_work.res_line["loading_percent"].to_numpy(dtype=np.float64, copy=False)
+                l_mask = ll_arr > l_lim_mc
+                if np.any(l_mask):
+                    viol_lines = [line_names_mc[int(li)] for li in net_work.res_line.index.to_numpy()[l_mask]]
+
+            viol_trafos: list[str] = []
+            if not net_work.res_trafo.empty:
+                tl_arr = net_work.res_trafo["loading_percent"].to_numpy(dtype=np.float64, copy=False)
+                t_mask = tl_arr > t_lim_mc
+                if np.any(t_mask):
+                    viol_trafos = [trafo_names_mc[int(ti)] for ti in net_work.res_trafo.index.to_numpy()[t_mask]]
+
+            out_chunk.append((i, {
+                "viol_buses": viol_buses,
+                "viol_lines": viol_lines,
+                "viol_trafos": viol_trafos,
+                "bus_vm": bus_vm,
+                "excluded_buses": excluded_buses,
+                "total_violations": len(viol_buses) + len(viol_lines) + len(viol_trafos),
+            }))
+        return out_chunk
+
+    # Run chunks in parallel: 1 net copy per worker (zero per-sample deepcopy).
+    # If a caller/test monkeypatched `_run_probabilistic_sample`, honor the override.
     raw_results: list[dict | None] = [None] * n
-    with ThreadPoolExecutor(max_workers=min(n, 8)) as pool:
-        futures = {
-            pool.submit(
-                _run_probabilistic_sample,
-                np.where(renewable_mask, float(sgen_mults[i]), 1.0), float(load_mults[i]),
-                net_base,
-                sgen_p_base, sgen_p_ceiling, sgen_p_max,
-                request.vm_upper_pu, request.vm_lower_pu,
-                request.max_line_loading_pct, request.max_trafo_loading_pct,
-            ): i
-            for i in range(n)
-        }
-        for future in as_completed(futures):
-            raw_results[futures[future]] = future.result()
+    n_workers = min(n, 8)
+    if _run_probabilistic_sample is _DEFAULT_RUN_PROBABILISTIC_SAMPLE:
+        chunks = [list(range(w, n, n_workers)) for w in range(n_workers)]
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for chunk_res in pool.map(_run_mc_chunk, chunks):
+                for idx_i, res_i in chunk_res:
+                    raw_results[idx_i] = res_i
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futures = {
+                pool.submit(
+                    _run_probabilistic_sample,
+                    np.where(renewable_mask, float(sgen_mults[i]), 1.0), float(load_mults[i]),
+                    net_base,
+                    sgen_p_base, sgen_p_ceiling, sgen_p_max,
+                    request.vm_upper_pu, request.vm_lower_pu,
+                    request.max_line_loading_pct, request.max_trafo_loading_pct,
+                ): i
+                for i in range(n)
+            }
+            for future in as_completed(futures):
+                raw_results[futures[future]] = future.result()
 
     converged = [r for r in raw_results if r is not None]
     n_converged = len(converged)
@@ -8677,92 +8943,160 @@ def _load_cut_off(net) -> tuple[list[str], float]:
     return [_bus_display_name(net, int(b)) for b in per_bus.index], round(float(per_bus.sum()), 4)
 
 
+def _ptdf_lodf_screen_lines(net_solved, max_line_loading_pct: float, margin_pct: float = 15.0) -> set[int] | None:
+    """Optional DC PTDF/LODF fast thermal screen for large networks: returns indices
+    of in-service lines whose estimated post-outage flow could exceed
+    `(max_line_loading_pct - margin_pct)` or whose outage could disconnect a bus
+    (LODF singular). Returns None if PTDF/LODF cannot be computed (fall back to full AC)."""
+    try:
+        from pandapower.pypower.makeLODF import makeLODF
+        from pandapower.pypower.makePTDF import makePTDF
+        ppc = net_solved._ppc["internal"]
+        base_mva = float(ppc["baseMVA"])
+        ptdf = makePTDF(base_mva, ppc["bus"], ppc["branch"])
+        lodf = makeLODF(ppc["branch"], ptdf)
+        f_br, _t_br = net_solved._pd2ppc_lookups["branch"]["line"]
+        br_status = net_solved._ppc["branch"][:, 10].astype(bool)
+        br_cumsum = np.cumsum(br_status) - 1
+        line_indices = list(net_solved.line.index)
+        p_base = np.zeros(len(ppc["branch"]), dtype=np.float64)
+        s_lim = np.full(len(ppc["branch"]), np.inf, dtype=np.float64)
+        line_int_map: dict[int, int] = {}
+        for pos, pp_idx in enumerate(line_indices):
+            br_ppc = f_br + pos
+            if br_ppc < len(br_status) and br_status[br_ppc]:
+                ib = int(br_cumsum[br_ppc])
+                line_int_map[int(pp_idx)] = ib
+                pf = float(net_solved.res_line.at[pp_idx, "p_from_mw"])
+                p_base[ib] = pf if math.isfinite(pf) else 0.0
+                load_pct = float(net_solved.res_line.at[pp_idx, "loading_percent"])
+                if load_pct > 1e-3 and abs(pf) > 1e-6:
+                    s_lim[ib] = abs(pf) / (load_pct / 100.0)
+        threshold = max(0.0, float(max_line_loading_pct) - margin_pct) / 100.0
+        flagged: set[int] = set()
+        for pp_idx, ib in line_int_map.items():
+            col = lodf[:, ib]
+            if not np.all(np.isfinite(col)):
+                flagged.add(pp_idx)
+                continue
+            post_p = np.abs(p_base + col * p_base[ib])
+            post_p[ib] = 0.0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = post_p / s_lim
+            if np.any(ratio >= threshold):
+                flagged.add(pp_idx)
+        return flagged
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _n1_sweep(net_copy, current_ts: str, vm_lower: float, vm_upper: float,
-              max_line_loading_pct: float, max_trafo_loading_pct: float, only: set | None = None) -> dict:
+              max_line_loading_pct: float, max_trafo_loading_pct: float, only: set | None = None,
+              fast_screen: bool = False) -> dict:
     """Every single outage of an in-service line or transformer, one power
     flow each, on `net_copy` as prepared (an operating point, maybe a dispatch
     applied, maybe a branch already out). Returns the counts, the violation
     rows (each with its `outage_cause`), the outages that did not converge, and
     the outages that cut load off (`outages_disconnecting_load`: buses and MW) —
     not limit violations, but not secure either."""
-    all_violations: list[dict] = []
-    outages_with_violations = 0
-    total_tested = 0
-    # Outages after which the power flow did not converge, or the assessment
-    # failed. They used to count as zero violations — i.e. as secure.
-    non_converged_outages: list[str] = []
-    disconnecting: list[dict] = []
-    live_buses = net_copy.bus.index[net_copy.bus["in_service"].astype(bool)]
+    if not getattr(net_copy, "converged", False) or net_copy.res_bus.empty:
+        try:
+            pp.runpp(net_copy, algorithm="nr", numba=False)
+        except Exception:  # noqa: BLE001
+            pass
 
+    live_buses = net_copy.bus.index[net_copy.bus["in_service"].astype(bool)]
+    outage_items: list[tuple[str, int]] = []
     for el_type, table, ends in (("line", net_copy.line, ("from_bus", "to_bus")),
                                  ("trafo", net_copy.trafo, ("hv_bus", "lv_bus"))):
-        # A branch already out of service is not a contingency. It used to be
-        # "tested" and then put back *in* service for the rest of the sweep.
-        # Nor is one whose bus is out (an island an earlier outage left, N-1-1).
         live = table["in_service"].astype(bool) & table[ends[0]].isin(live_buses) & table[ends[1]].isin(live_buses)
         for idx in table.index[live]:
-            if only is not None and (el_type, int(idx)) not in only:
-                continue                                  # outside the scope asked for
-            total_tested += 1
+            ii = int(idx)
+            if only is not None and (el_type, ii) not in only:
+                continue
+            outage_items.append((el_type, ii))
+
+    total_tested = len(outage_items)
+    if fast_screen and total_tested > 50 and only is None:
+        flagged_lines = _ptdf_lodf_screen_lines(net_copy, max_line_loading_pct)
+        if flagged_lines is not None:
+            outage_items = [(et, ii) for et, ii in outage_items if et != "line" or ii in flagged_lines]
+
+    bus_names = {int(i): _bus_display_name(net_copy, int(i)) for i in net_copy.bus.index}
+    line_names = {int(i): _line_display_name(net_copy, int(i)) for i in net_copy.line.index}
+    trafo_names = {int(i): _trafo_display_name(net_copy, int(i)) for i in net_copy.trafo.index}
+
+    def _run_outage_chunk(chunk: list[tuple[str, int]], shared_net=None):
+        net_w = shared_net if shared_net is not None else copy.deepcopy(net_copy)
+        c_violations: list[dict] = []
+        c_outages_with_viol = 0
+        c_non_conv: list[str] = []
+        c_disc: list[dict] = []
+        for el_type, idx in chunk:
+            table = net_w.line if el_type == "line" else net_w.trafo
+            oc_name = line_names[idx] if el_type == "line" else trafo_names[idx]
             table.at[idx, "in_service"] = False
             try:
-                # Beyond solver precision only: a unit holding exactly the band's
-                # edge read as "1.05 p.u. above 1.05" after every outage.
                 df_results_ca, _ = ca.contingency_assessment_single(
-                    net_copy, el_type, idx, current_ts,
+                    net_w, el_type, idx, current_ts,
                     vm_lower=vm_lower - _SCREEN_VM_TOL,
                     vm_upper=vm_upper + _SCREEN_VM_TOL,
                     max_line_loading_pct=max_line_loading_pct + _SCREEN_LOADING_TOL,
                     max_trafo_loading_pct=max_trafo_loading_pct + _SCREEN_LOADING_TOL,
                 )
             except Exception:
-                # One bad outage must not abort the sweep — but it is reported.
                 table.at[idx, "in_service"] = True
-                non_converged_outages.append(
-                    _line_display_name(net_copy, int(idx)) if el_type == "line"
-                    else _trafo_display_name(net_copy, int(idx)))
+                c_non_conv.append(oc_name)
                 continue
-            converged = getattr(net_copy, "converged", True)
-            lost_buses, lost_mw = _load_cut_off(net_copy) if converged else ([], 0.0)
+            converged = getattr(net_w, "converged", True)
+            lost_buses, lost_mw = _load_cut_off(net_w) if converged else ([], 0.0)
             table.at[idx, "in_service"] = True
             if not converged:
-                non_converged_outages.append(
-                    _line_display_name(net_copy, int(idx)) if el_type == "line"
-                    else _trafo_display_name(net_copy, int(idx)))
+                c_non_conv.append(oc_name)
                 continue
             if lost_buses:
-                disconnecting.append({"outage": _line_display_name(net_copy, int(idx)) if el_type == "line"
-                                      else _trafo_display_name(net_copy, int(idx)),
-                                      "buses": lost_buses, "load_mw": lost_mw})
-
+                c_disc.append({"outage": oc_name, "buses": lost_buses, "load_mw": lost_mw})
             if isinstance(df_results_ca, list):
                 df_results_ca = pd.DataFrame(df_results_ca)
             if df_results_ca.empty:
                 continue
-
-            outages_with_violations += 1
-            # Map each violation's raw index to a readable bus/line/trafo name.
-            element_names = []
-            for _, row in df_results_ca.iterrows():
-                v_idx = int(row["violation_element_index"])
-                if row["violation_type"] == "bus_vm_pu":
-                    name = _bus_display_name(net_copy, v_idx)
-                elif row["violation_type"] == "line_loading":
-                    name = _line_display_name(net_copy, v_idx)
-                elif row["violation_type"] == "trafo_loading":
-                    name = _trafo_display_name(net_copy, v_idx)
-                else:
-                    name = f"Element_{v_idx}"
-                element_names.append(name)
-
+            c_outages_with_viol += 1
+            v_types = df_results_ca["violation_type"].tolist()
+            v_idxs = df_results_ca["violation_element_index"].tolist()
+            element_names = [
+                (bus_names.get(int(vi)) if vt == "bus_vm_pu"
+                 else line_names.get(int(vi)) if vt == "line_loading"
+                 else trafo_names.get(int(vi)) if vt == "trafo_loading"
+                 else f"Element_{int(vi)}") or f"Element_{int(vi)}"
+                for vt, vi in zip(v_types, v_idxs)
+            ]
             df_results_ca["element_name"] = element_names
             df_results_ca["timestamp"] = df_results_ca["timestamp"].astype(str)
-            _oc = (_line_display_name(net_copy, int(idx)) if el_type == "line"
-                   else _trafo_display_name(net_copy, int(idx)))
-            df_results_ca["outage_cause"] = _oc
+            df_results_ca["outage_cause"] = oc_name
             if "value" in df_results_ca.columns:
                 df_results_ca["value"] = df_results_ca["value"].round(3)
-            all_violations.extend(df_results_ca.to_dict(orient="records"))
+            c_violations.extend(df_results_ca.to_dict(orient="records"))
+        return c_violations, c_outages_with_viol, c_non_conv, c_disc
+
+    all_violations: list[dict] = []
+    outages_with_violations = 0
+    non_converged_outages: list[str] = []
+    disconnecting: list[dict] = []
+
+    if len(outage_items) > 50:
+        n_workers = min(8, os.cpu_count() or 4, max(2, len(outage_items) // 16))
+        chunk_size = math.ceil(len(outage_items) / n_workers)
+        chunks = [outage_items[k:k + chunk_size] for k in range(0, len(outage_items), chunk_size)]
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            for c_v, c_owv, c_nc, c_d in pool.map(_run_outage_chunk, chunks):
+                all_violations.extend(c_v)
+                outages_with_violations += c_owv
+                non_converged_outages.extend(c_nc)
+                disconnecting.extend(c_d)
+    else:
+        all_violations, outages_with_violations, non_converged_outages, disconnecting = _run_outage_chunk(
+            outage_items, shared_net=net_copy
+        )
 
     temporary = _with_temporary_limits(all_violations, net_copy)
     return {"total_outages_tested": total_tested, "total_outages_causing_violations": outages_with_violations,
@@ -10534,20 +10868,34 @@ async def compute_flexibility_envelope(request: FlexibilityEnvelopeRequest):
     q_values = sorted(set(list(np.linspace(q_min, q_max, resolution)) + [qg_base]))
     grid_points = [(p, q) for p in p_values for q in q_values]
 
-    # Parallel sweep
-    results: list[dict] = []
-    with ThreadPoolExecutor(max_workers=min(len(grid_points), 8)) as pool:
-        futs = {
-            pool.submit(
-                _run_envelope_point,
-                p, q, net_base, sgen_idx,
+    # Parallel sweep: 1 net copy per worker with warm-start + PQ recycling (zero per-point deepcopy)
+    try:
+        pp.runpp(net_base, algorithm="nr", numba=False)
+    except Exception:  # noqa: BLE001
+        pass
+
+    def _run_env_chunk(pts: list[tuple[float, float]]) -> list[dict]:
+        net_work = copy.deepcopy(net_base)
+        out = []
+        for p, q in pts:
+            r = _run_envelope_point(
+                p, q, net_work, sgen_idx,
                 request.vm_upper_pu, request.vm_lower_pu,
                 request.max_line_loading_pct, request.max_trafo_loading_pct,
-            ): (p, q)
-            for p, q in grid_points
-        }
-        for fut in as_completed(futs):
-            results.append(fut.result())
+                in_place=True,
+            )
+            if not r["converged"]:
+                net_work = copy.deepcopy(net_base)
+            out.append(r)
+        return out
+
+    results: list[dict] = []
+    n_workers = min(len(grid_points), 8)
+    chunk_size = math.ceil(len(grid_points) / max(1, n_workers))
+    chunks = [grid_points[k:k + chunk_size] for k in range(0, len(grid_points), chunk_size)]
+    with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+        for chunk_out in pool.map(_run_env_chunk, chunks):
+            results.extend(chunk_out)
 
     results.sort(key=lambda r: (round(r["p_mw"], 4), round(r["q_mvar"], 4)))
 
@@ -10787,6 +11135,12 @@ def _solve_hosting_capacity_mode(
     converged = False
     max_iter = _HOSTING_MAX_ITER
 
+    # Pre-solve net_probe once so bisection reuses it in-place with warm-start + PQ recycling.
+    try:
+        pp.runpp(net_probe, algorithm="nr", numba=False)
+    except Exception:  # noqa: BLE001
+        pass
+
     for _ in range(max_iter):
         mid = 0.5 * (low + high)
         q_mid = _hosting_q_target(mode, mid, base_q_mvar, power_factor, pf_sign, q_cap_mvar)
@@ -10799,6 +11153,7 @@ def _solve_hosting_capacity_mode(
             vm_lower_pu,
             max_line_loading_pct,
             max_trafo_loading_pct,
+            in_place=True,
         )
         last_diag = diag
         if diag.get("feasible"):
@@ -10943,6 +11298,7 @@ def _run_hosting_probabilistic_sample(
         vm_lower_pu,
         max_line_loading_pct,
         max_trafo_loading_pct,
+        in_place=True,
     )
 
 
@@ -11064,86 +11420,105 @@ def _solve_hosting_capacity_mode_probabilistic(
     converged = False
     max_iter = _HOSTING_MAX_ITER
 
-    for _ in range(max_iter):
-        mid = 0.5 * (low + high)
-        availability, load_mults = _draw_hosting_uncertainty_samples(n_samples, added_gen_sigma, load_sigma)
+    # Hoist LHS draw, base PF solve, worker-local net copies, and thread pool OUTSIDE the bisection loop:
+    # eliminates up to 2 * n_samples * max_iter deepcopies per bus!
+    availability, load_mults = _draw_hosting_uncertainty_samples(n_samples, added_gen_sigma, load_sigma)
+    n_s = len(availability)
+    try:
+        pp.runpp(net_probe, algorithm="nr", numba=False)
+    except Exception:  # noqa: BLE001
+        pass
+    load_p0 = net_probe.load["p_mw"].to_numpy(dtype=np.float64, copy=True) if len(net_probe.load) else None
+    load_q0 = net_probe.load["q_mvar"].to_numpy(dtype=np.float64, copy=True) if len(net_probe.load) else None
+    has_load = load_p0 is not None and len(load_p0) > 0
+    n_workers = min(n_s, 8)
+    worker_nets = [copy.deepcopy(net_probe) for _ in range(n_workers)]
+    worker_chunks = [list(range(w, n_s, n_workers)) for w in range(n_workers)]
 
-        sample_diags: list[dict | None] = [None] * len(availability)
-        with ThreadPoolExecutor(max_workers=min(len(availability), 8)) as pool:
-            futures = {
-                pool.submit(
-                    _run_hosting_probabilistic_sample,
-                    float(availability[i]),
-                    float(load_mults[i]),
-                    net_probe,
-                    test_idx,
-                    mid,
-                    q_mode,
-                    power_factor,
-                    pf_sign,
-                    base_q_mvar,
-                    q_cap_mvar,
-                    vm_upper_pu,
-                    vm_lower_pu,
-                    max_line_loading_pct,
-                    max_trafo_loading_pct,
-                ): i
-                for i in range(len(availability))
-            }
-            for future in as_completed(futures):
-                sample_diags[futures[future]] = future.result()
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        for _ in range(max_iter):
+            mid = 0.5 * (low + high)
 
-        diags = [diag for diag in sample_diags if diag is not None]
-        if not diags:
-            eval_res = {
-                "p_mw": float(mid),
-                "n_samples": int(len(availability)),
-                "n_converged": 0,
-                "p_any_violation": 1.0,
-                "binding_constraint": {
-                    "type": "no_convergence",
-                    "element": "monte_carlo_samples",
-                    "value": 1.0,
-                    "limit": 0.0,
-                    "units": "flag",
-                    "sample_probability": 1.0,
-                    "risk_threshold": float(risk_threshold),
-                },
-                "feasible": False,
-            }
-        else:
-            violation_count = sum(1 for diag in diags if not diag.get("feasible", False))
-            p_any_violation = violation_count / len(diags)
-            eval_res = {
-                "p_mw": float(mid),
-                "n_samples": int(len(availability)),
-                "n_converged": int(len(diags)),
-                "p_any_violation": round(p_any_violation, 4),
-                "binding_constraint": _aggregate_hosting_probabilistic_binding(
-                    diags,
-                    risk_threshold,
-                    len(availability),
-                    vm_upper_pu,
-                    vm_lower_pu,
-                    max(float(max_line_loading_pct), float(max_trafo_loading_pct)),
-                ),
-                "feasible": p_any_violation <= float(risk_threshold),
-            }
+            def _eval_hc_chunk(worker_idx: int, p_cand: float = mid) -> list[dict]:
+                net_w = worker_nets[worker_idx]
+                out_w: list[dict] = []
+                for i in worker_chunks[worker_idx]:
+                    if has_load:
+                        lm = float(load_mults[i])
+                        net_w.load["p_mw"] = load_p0 * lm
+                        net_w.load["q_mvar"] = load_q0 * lm
+                    realized_p = max(0.0, float(availability[i]) * p_cand)
+                    q_mvar = _hosting_q_target(q_mode, realized_p, base_q_mvar, power_factor, pf_sign, q_cap_mvar)
+                    diag_i = _run_envelope_point(
+                        realized_p,
+                        q_mvar,
+                        net_w,
+                        test_idx,
+                        vm_upper_pu,
+                        vm_lower_pu,
+                        max_line_loading_pct,
+                        max_trafo_loading_pct,
+                        in_place=True,
+                    )
+                    if not diag_i.get("converged", False):
+                        net_w = worker_nets[worker_idx] = copy.deepcopy(net_probe)
+                    out_w.append(diag_i)
+                return out_w
 
-        last_eval = eval_res
-        if eval_res["feasible"]:
-            best_p = mid
-            best_eval = eval_res
-            low = mid
-        else:
-            if first_infeasible_p is None or mid < first_infeasible_p:
-                first_infeasible_p = mid
-                first_infeasible_eval = eval_res
-            high = mid
+            diags: list[dict] = []
+            for chunk_out in pool.map(_eval_hc_chunk, range(n_workers)):
+                diags.extend(chunk_out)
 
-        if (high - low) <= tolerance_mw:
-            converged = True
-            break
+            if not diags:
+                eval_res = {
+                    "p_mw": float(mid),
+                    "n_samples": int(n_s),
+                    "n_converged": 0,
+                    "p_any_violation": 1.0,
+                    "binding_constraint": {
+                        "type": "no_convergence",
+                        "element": "monte_carlo_samples",
+                        "value": 1.0,
+                        "limit": 0.0,
+                        "units": "flag",
+                        "sample_probability": 1.0,
+                        "risk_threshold": float(risk_threshold),
+                    },
+                    "feasible": False,
+                }
+            else:
+                violation_count = sum(1 for diag in diags if not diag.get("feasible", False))
+                p_any_violation = violation_count / len(diags)
+                eval_res = {
+                    "p_mw": float(mid),
+                    "n_samples": int(n_s),
+                    "n_converged": int(len(diags)),
+                    "p_any_violation": round(p_any_violation, 4),
+                    "binding_constraint": _aggregate_hosting_probabilistic_binding(
+                        diags,
+                        risk_threshold,
+                        n_s,
+                        vm_upper_pu,
+                        vm_lower_pu,
+                        max(float(max_line_loading_pct), float(max_trafo_loading_pct)),
+                    ),
+                    "feasible": p_any_violation <= float(risk_threshold),
+                }
+
+            last_eval = eval_res
+            if eval_res["feasible"]:
+                best_p = mid
+                best_eval = eval_res
+                low = mid
+            else:
+                if first_infeasible_p is None or mid < first_infeasible_p:
+                    first_infeasible_p = mid
+                    first_infeasible_eval = eval_res
+                high = mid
+
+            if (high - low) <= tolerance_mw:
+                converged = True
+                break
 
     had_feasible = best_eval is not None
     if best_eval is None:
@@ -11943,39 +12318,47 @@ def _n1_study(request, ts: str, model, net, net_base, prices, pext0: dict, qext0
     load_reduction = bool(getattr(request, "n1_load_reduction", True))
     reach = {g: float(request.n1_reach_pct) / 100.0 * max(float(value(model.Pg_max[g])), 0.0) for g in model.G}
 
+    # Cache built contingency Pyomo blocks across SCOPF rounds and preventive/corrective modes
+    # (built via build_opf_model with 0 throwaway IPOPT solves, instead of 1–2 IPOPT solves/outage).
+    m_k_cache: dict[tuple[str, int], object] = {}
+
     def solve_mode(mode, outages):
         base = model.clone()
         scopf.release(base, keep)
         states, built = {}, []
         for name, table, idx in outages:
-            net_k, islanded = _outage_net(net, table, idx)
-            # Only units can be on an island studied here (load would have been skipped):
-            # out of service with it, so their output is lost and the others cover it.
-            if islanded:
-                net_k.bus.loc[islanded, "in_service"] = False
-            try:
-                pp.runpp(net_k)
-            except Exception:  # noqa: BLE001 — the OPF starts from wherever it can
-                pass
-            try:
-                db_k = _outage_admittances(db, net, net_k, table, idx)
-                _, m_k = fe.optimization_model_base(net_k, net_base, db_k["Yff_r"], db_k["Yff_i"], db_k["Yft_r"],
-                                                    db_k["Yft_i"], db_k["TAPS"], db_k["trafo_ranges"],
-                                                    db_k["trafo_defaults"], db_k["branch_to_trafo"], **engine_kwargs)
-            except Exception:  # noqa: BLE001 — an outage the model cannot be built for is reported
-                skipped.append({"outage": name, "reason": "the post-outage model could not be built"})
-                continue
-            if m_k is None:
-                skipped.append({"outage": name, "reason": "the post-outage model could not be built"})
-                continue
-            scopf.release(m_k, keep, free_held_q=True)
-            scopf.soften(m_k, emergency / 100.0, lo, hi)
-            for e in m_k.Ext:                                   # the same grid-connection limits after the outage
-                if e in base.Ext:
-                    for var in ("Pext", "Qext"):
-                        getattr(m_k, var)[e].setlb(getattr(base, var)[e].lb)
-                        getattr(m_k, var)[e].setub(getattr(base, var)[e].ub)
-            states[name] = m_k
+            ckey = (table, idx)
+            template = m_k_cache.get(ckey)
+            if template is None:
+                net_k, islanded = _outage_net(net, table, idx)
+                # Only units can be on an island studied here (load would have been skipped):
+                # out of service with it, so their output is lost and the others cover it.
+                if islanded:
+                    net_k.bus.loc[islanded, "in_service"] = False
+                try:
+                    pp.runpp(net_k)
+                except Exception:  # noqa: BLE001 — the OPF starts from wherever it can
+                    pass
+                try:
+                    db_k = _outage_admittances(db, net, net_k, table, idx)
+                    template = fe.build_opf_model(net_k, net_base, db_k["Yff_r"], db_k["Yff_i"], db_k["Yft_r"],
+                                                  db_k["Yft_i"], db_k["TAPS"], db_k["trafo_ranges"],
+                                                  db_k["trafo_defaults"], db_k["branch_to_trafo"], **engine_kwargs)
+                except Exception:  # noqa: BLE001 — an outage the model cannot be built for is reported
+                    skipped.append({"outage": name, "reason": "the post-outage model could not be built"})
+                    continue
+                if template is None:
+                    skipped.append({"outage": name, "reason": "the post-outage model could not be built"})
+                    continue
+                scopf.release(template, keep, free_held_q=True)
+                scopf.soften(template, emergency / 100.0, lo, hi)
+                for e in template.Ext:                                   # the same grid-connection limits after the outage
+                    if e in base.Ext:
+                        for var in ("Pext", "Qext"):
+                            getattr(template, var)[e].setlb(getattr(base, var)[e].lb)
+                            getattr(template, var)[e].setub(getattr(base, var)[e].ub)
+                m_k_cache[ckey] = template
+            states[name] = template.clone()
             built.append((name, table, idx))
         top = scopf.build(base, states, mode, reach, request.opf_lambda_p, request.opf_lambda_q,
                           load_reduction=load_reduction)
@@ -13204,7 +13587,7 @@ async def plan_over_time(request: PlanRequest):
             pp.runpp(net)
         except Exception:  # noqa: BLE001
             pass
-        _res, m = fe.optimization_model_base(
+        m = fe.build_opf_model(
             net, net_base, db["Yff_r"], db["Yff_i"], db["Yft_r"], db["Yft_i"], db["TAPS"], db["trafo_ranges"],
             db["trafo_defaults"], db["branch_to_trafo"], opf_vm_lower=lo, opf_vm_upper=hi,
             fixed_setpoints=fixed or None, branch_limits=caps or None,
@@ -14226,10 +14609,20 @@ def _data_inspector(request, ref_request, ts: str, ref_ts: str):
     if ts not in timestamps or ref_ts not in timestamps:
         return None
     i_cur, i_ref = timestamps.index(ts), timestamps.index(ref_ts)
+    res_min = None
+    if len(timestamps) >= 2:
+        try:
+            dts = pd.to_datetime(timestamps[:min(24, len(timestamps))])
+            diffs = np.diff(dts.asi8) / 60e9
+            pos = diffs[diffs > 0]
+            if len(pos):
+                res_min = float(np.median(pos))
+        except Exception:  # noqa: BLE001
+            res_min = None
 
     def inspect(table: str, idx: int) -> dict | None:
         values = series.get((table, int(idx)))
-        return None if values is None else plausibility.check(values, i_ref, i_cur)
+        return None if values is None else plausibility.check(values, i_ref, i_cur, resolution_min=res_min)
     return inspect
 
 
@@ -15618,43 +16011,32 @@ def _largest_changes(base_rows, prop_rows, key, value, n=5):
             for k, vb, vp, d in deltas[:n] if abs(d) > 1e-6]
 
 
-@app.post("/api/proposals/compare")
-@_off_event_loop
-async def compare_networks(request: CompareNetworksRequest):
-    """The same study on the base and on a proposal, at the same operating
-    point (one timestamp, one dataset, the same limits and stress factors),
-    and the difference. Two separate calls could land on two different ticks;
-    one call cannot."""
-    study = (request.study or "rsa").strip().lower()
-    if study not in ("rsa", "n1", "opf", "scan"):
-        raise HTTPException(status_code=400, detail="study must be 'rsa', 'n1', 'opf' or 'scan'.")
-    ref = _reference(request)
-    if ref != BASE_NETWORK and ref not in _proposals():
-        raise HTTPException(status_code=400, detail=f"against: no proposal {ref!r}. Existing: {sorted(_proposals())}.")
-    if request.proposals:
-        return await _compare_several(request, study)
-    name = (request.proposal or "").strip()
-    if name in ("", BASE_NETWORK):
-        raise HTTPException(status_code=400, detail="Name a proposal to compare with the base.")
-    if name not in _proposals():
-        raise HTTPException(status_code=400, detail=f"No proposal {name!r}. Existing: {sorted(_proposals())}.")
-    if name == ref:
-        raise HTTPException(status_code=400, detail=f"{name!r} cannot be compared with itself.")
+async def _compare_one_network(request: CompareNetworksRequest, study: str, name: str,
+                               *, base_cache: dict | None = None) -> dict:
+    """Compare one proposal `name` against `_reference(request)`, reusing
+    `base_cache` when comparing several proposals so the reference study runs once."""
     if study == "scan":
-        return _compare_over_time(request, name)
+        return _compare_over_time(request, name, base_cache=base_cache)
     if study == "opf":
-        return await _compare_opf(request, name)
+        return await _compare_opf(request, name, base_cache=base_cache)
     ts = _resolve_tick(request.data_source, request.timestamp)
     runner = run_security_assessment if study == "rsa" else simulate_all_contingencies
 
     results = {}
     for label, network in (("base", _reference(request)), ("proposal", name)):
+        if label == "base" and base_cache is not None and "base" in base_cache:
+            results["base"] = base_cache["base"]
+            results["base_added"] = base_cache.get("base_added")
+            continue
         req = GridRequest(**request.model_dump(exclude={"proposal", "study", "network", "against",
                                                         "proposals", "timestamp", "data_source"}),
                           network=network, timestamp=ts, data_source=request.data_source)
         _tick_report.first = None
         results[label] = await runner(req)
         results[label + "_added"] = getattr(_tick_report, "first", None)
+        if label == "base" and base_cache is not None:
+            base_cache["base"] = results["base"]
+            base_cache["base_added"] = results["base_added"]
     base, prop = results["base"], results["proposal"]
 
     out = {"study": study, "timestamp": ts, "data_source": _dataset_label(request),
@@ -15704,6 +16086,31 @@ async def compare_networks(request: CompareNetworksRequest):
     return out
 
 
+@app.post("/api/proposals/compare")
+@_off_event_loop
+async def compare_networks(request: CompareNetworksRequest):
+    """The same study on the base and on a proposal, at the same operating
+    point (one timestamp, one dataset, the same limits and stress factors),
+    and the difference. Two separate calls could land on two different ticks;
+    one call cannot."""
+    study = (request.study or "rsa").strip().lower()
+    if study not in ("rsa", "n1", "opf", "scan"):
+        raise HTTPException(status_code=400, detail="study must be 'rsa', 'n1', 'opf' or 'scan'.")
+    ref = _reference(request)
+    if ref != BASE_NETWORK and ref not in _proposals():
+        raise HTTPException(status_code=400, detail=f"against: no proposal {ref!r}. Existing: {sorted(_proposals())}.")
+    if request.proposals:
+        return await _compare_several(request, study)
+    name = (request.proposal or "").strip()
+    if name in ("", BASE_NETWORK):
+        raise HTTPException(status_code=400, detail="Name a proposal to compare with the base.")
+    if name not in _proposals():
+        raise HTTPException(status_code=400, detail=f"No proposal {name!r}. Existing: {sorted(_proposals())}.")
+    if name == ref:
+        raise HTTPException(status_code=400, detail=f"{name!r} cannot be compared with itself.")
+    return await _compare_one_network(request, study, name)
+
+
 def _reference(request: CompareNetworksRequest) -> str:
     """The network a proposal is compared with: the base, or `against`."""
     return (request.against or "").strip() or BASE_NETWORK
@@ -15735,9 +16142,15 @@ async def _compare_several(request: CompareNetworksRequest, study: str) -> dict:
     if study != "scan" and request.timestamp is None:
         # One tick for all: "latest" must not move between the comparisons.
         request = request.model_copy(update={"timestamp": _resolve_tick(request.data_source, None)})
+    base_cache: dict = {}
     comparisons = []
     for n in names:
-        comparisons.append(await compare_networks(request.model_copy(update={"proposal": n, "proposals": None})))
+        comparisons.append(
+            await _compare_one_network(
+                request.model_copy(update={"proposal": n, "proposals": None}),
+                study, n, base_cache=base_cache,
+            )
+        )
     first = comparisons[0]
     table = [{"network": _reference(request), "role": "reference",
               **{k: first["base"].get(k) for k in _RANK_FIELDS.get(study, first["base"].keys())}}]
@@ -15755,7 +16168,7 @@ async def _compare_several(request: CompareNetworksRequest, study: str) -> dict:
             "proposals": names, "table": table, "comparisons": comparisons}
 
 
-def _compare_over_time(request: CompareNetworksRequest, name: str) -> dict:
+def _compare_over_time(request: CompareNetworksRequest, name: str, *, base_cache: dict | None = None) -> dict:
     """The security assessment on the base and on proposal `name` at every
     tick of one window, with the same dataset, limits and stress factors.
 
@@ -15789,8 +16202,13 @@ def _compare_over_time(request: CompareNetworksRequest, name: str) -> dict:
         return {(v.get("violation_type"), str(v.get("element"))): v.get("value") for v in rows}
 
     per = {"base": [], "proposal": []}
+    if base_cache is not None and "scan_base" in base_cache:
+        per["base"] = base_cache["scan_base"]
+        sides = [("proposal", requests["proposal"])]
+    else:
+        sides = list(requests.items())
     for ts in ticks:
-        for side, req in requests.items():
+        for side, req in sides:
             try:
                 r = _run_rsa_snapshot(ts, req)
             except HTTPException as exc:
@@ -15809,6 +16227,8 @@ def _compare_over_time(request: CompareNetworksRequest, name: str) -> dict:
                               "max_line": max(lines) if lines else None,
                               "max_trafo": max(trafos) if trafos else None,
                               "slack": r.get("slack_import_mw")})
+    if base_cache is not None and "scan_base" not in base_cache:
+        base_cache["scan_base"] = per["base"]
 
     def worst(side, field, highest=True):
         pairs = [(row[field], ts) for row, ts in zip(per[side], ticks)
@@ -15921,7 +16341,7 @@ def _opf_digest(r: dict) -> dict:
     return out
 
 
-async def _compare_opf(request: CompareNetworksRequest, name: str) -> dict:
+async def _compare_opf(request: CompareNetworksRequest, name: str, *, base_cache: dict | None = None) -> dict:
     """The deterministic flexibility OPF on the base and on a proposal at one
     operating point: whether a corrective dispatch exists on each, what it
     takes, and how each unit's dispatch differs."""
@@ -15932,6 +16352,10 @@ async def _compare_opf(request: CompareNetworksRequest, name: str) -> dict:
     results = {}
     try:
         for label, network in (("base", _reference(request)), ("proposal", name)):
+            if label == "base" and base_cache is not None and "opf_base" in base_cache:
+                results["base"] = base_cache["opf_base"]
+                results["base_added"] = base_cache.get("opf_base_added")
+                continue
             req = FlexibilityRequest(
                 timestamp=ts, data_source=request.data_source, network=network,
                 load_scaling_factor=request.load_scaling_factor,
@@ -15939,6 +16363,9 @@ async def _compare_opf(request: CompareNetworksRequest, name: str) -> dict:
             _tick_report.first = None
             results[label] = await optimise_flexibility(req)
             results[label + "_added"] = getattr(_tick_report, "first", None)
+            if label == "base" and base_cache is not None:
+                base_cache["opf_base"] = results["base"]
+                base_cache["opf_base_added"] = results["base_added"]
     finally:
         (app_data["last_dispatch_result"], app_data["last_dispatch_timestamp"],
          app_data["last_dispatch_context"]) = last

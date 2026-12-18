@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import collections
 import io
+import os
 import re
+import threading
 import zipfile
 
 from lxml import etree
@@ -96,6 +98,11 @@ def _xml_members(source) -> list[tuple[str, bytes]]:
     return out
 
 
+_MODEL_CACHE: collections.OrderedDict = collections.OrderedDict()
+_MODEL_CACHE_LOCK = threading.Lock()
+_MODEL_CACHE_MAX = 8
+
+
 class CimModel:
     """Every object of a CIM model by its mRID."""
 
@@ -111,6 +118,26 @@ class CimModel:
         self._reverse: dict[str, dict[str, list[str]]] | None = None
 
     # -- reading -------------------------------------------------------------------------------------------------
+
+    @classmethod
+    def read_cached(cls, path: str) -> "CimModel":
+        """Read a CGMES zip from disk with a small (path, mtime, size) LRU cache so
+        loading a model parses its XML profiles once across read_cgmes, _from_cim_v3,
+        add_unconverted_switches and _remember_loaded."""
+        abs_path = os.path.abspath(str(path))
+        st = os.stat(abs_path)
+        key = (abs_path, st.st_mtime_ns, st.st_size)
+        with _MODEL_CACHE_LOCK:
+            hit = _MODEL_CACHE.get(key)
+            if hit is not None:
+                _MODEL_CACHE.move_to_end(key)
+                return hit
+        model = cls.read(abs_path)
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHE[key] = model
+            while len(_MODEL_CACHE) > _MODEL_CACHE_MAX:
+                _MODEL_CACHE.popitem(last=False)
+        return model
 
     @classmethod
     def read(cls, source) -> "CimModel":

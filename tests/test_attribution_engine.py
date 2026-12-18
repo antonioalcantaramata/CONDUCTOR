@@ -37,21 +37,33 @@ class TestBasicContract:
         assert report["violations"]
 
     def test_counts_its_own_work(self, report):
-        """One base solve, one per perturbation, and one to restore the base.
-
-        Two per source where both P and Q can be perturbed, but only one for
-        `gen` elements: pandapower's gen table has no q_mvar column, because a
-        PV generator sets voltage and its reactive output is solved for.
-        """
+        """Analytical Jacobian adjoint uses 1 base AC power flow for all injection
+        sensitivities (0 extra PFs per source), falling back to finite differences
+        (at most 2*sources + 2) if needed."""
         sources = report["n_sources_tested"]
         injections = report["n_power_flows"] - report["n_setpoint_power_flows"]
-        assert sources + 2 <= injections <= 2 * sources + 2
-        # Set-points: one per unit, at most 9 per checked violation (5 at most), one to restore.
-        assert report["n_setpoint_power_flows"] <= 5 + 5 * 9 + 1
+        assert 1 <= injections <= 2 * sources + 2
+        if "Jacobian" in report["method"]:
+            assert injections == 1
+        # Set-points: one per unit, at most 9 per checked violation (5 at most), plus restore.
+        assert report["n_setpoint_power_flows"] <= 5 + 5 * 9 + 2
 
     def test_states_its_method_and_limits(self, report):
-        assert "perturbation" in report["method"]
+        assert "Jacobian" in report["method"] or "perturbation" in report["method"]
         assert any("local" in n for n in report["notes"])
+
+    def test_jacobian_matches_finite_difference(self, violating_case14):
+        an = attribute_violations(violating_case14, "t", vm_upper=1.02, use_jacobian=True)
+        fd = attribute_violations(violating_case14, "t", vm_upper=1.02, use_jacobian=False)
+        assert len(an["violations"]) == len(fd["violations"])
+        for va, vf in zip(an["violations"], fd["violations"]):
+            da = {d["source"]: d for d in va["drivers"]}
+            df = {d["source"]: d for d in vf["drivers"]}
+            for src in set(da) & set(df):
+                if da[src]["d_per_mw"] is not None and df[src]["d_per_mw"] is not None:
+                    assert da[src]["d_per_mw"] == pytest.approx(df[src]["d_per_mw"], abs=5e-4)
+                if da[src]["d_per_mvar"] is not None and df[src]["d_per_mvar"] is not None:
+                    assert da[src]["d_per_mvar"] == pytest.approx(df[src]["d_per_mvar"], abs=5e-4)
 
     def test_secure_operating_point_says_so(self, violating_case14):
         result = attribute_violations(violating_case14, "t", vm_lower=0.5, vm_upper=1.5)

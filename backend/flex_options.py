@@ -68,10 +68,12 @@ Pure functions over a solved Pyomo model: no app state, no HTTP.
 
 from __future__ import annotations
 
+import concurrent.futures
 import math
+import os
 from typing import Callable, NamedTuple
 
-from pyomo.environ import (Constraint, NonNegativeReals, Objective, Param, SolverFactory, Var, maximize,
+from pyomo.environ import (Constraint, NonNegativeReals, Objective, Param, SolverFactory, Suffix, Var, maximize,
                            minimize, value)
 from pyomo.opt import TerminationCondition
 
@@ -188,17 +190,71 @@ class Option(NamedTuple):
 # Solving
 # ---------------------------------------------------------------------------
 
-def solve(model) -> bool:
+def _ensure_warm_start_suffixes(model) -> None:
+    """Attach IPOPT primal/dual warm-start suffixes to `model` if not already present."""
+    for name, direction in (
+        ("dual", Suffix.IMPORT_EXPORT),
+        ("ipopt_zL_out", Suffix.IMPORT),
+        ("ipopt_zU_out", Suffix.IMPORT),
+        ("ipopt_zL_in", Suffix.EXPORT),
+        ("ipopt_zU_in", Suffix.EXPORT),
+    ):
+        if not hasattr(model, name):
+            setattr(model, name, Suffix(direction=direction))
+
+
+def _sync_warm_start_duals(model) -> bool:
+    """Copy bound multipliers from a previous solve into IPOPT's warm-start inputs.
+    Returns True if dual information was available."""
+    zL_out = getattr(model, "ipopt_zL_out", None)
+    zU_out = getattr(model, "ipopt_zU_out", None)
+    if zL_out is None or zU_out is None or not (len(zL_out) or len(zU_out)):
+        return False
+    model.ipopt_zL_in.clear()
+    model.ipopt_zU_in.clear()
+    model.ipopt_zL_in.update(zL_out)
+    model.ipopt_zU_in.update(zU_out)
+    return True
+
+
+def solve(model, *, warm_start: bool = False) -> bool:
     """Solve in place; True only for an optimal solution (else the model keeps
-    the values it had)."""
+    the values it had). When `warm_start=True`, attaches IPOPT dual suffixes and
+    uses `warm_start_init_point='yes'` when duals from a prior solve exist,
+    falling back transparently to a cold start if needed."""
+    solver = SolverFactory("ipopt")
+    if warm_start:
+        _ensure_warm_start_suffixes(model)
+        if _sync_warm_start_duals(model):
+            try:
+                res = solver.solve(
+                    model, tee=False, load_solutions=False,
+                    options={
+                        "warm_start_init_point": "yes",
+                        "warm_start_bound_push": 1e-6,
+                        "warm_start_mult_bound_push": 1e-6,
+                    },
+                )
+                if res.solver.termination_condition == TerminationCondition.optimal:
+                    model.solutions.load_from(res)
+                    return True
+            except Exception:  # noqa: BLE001 — fall through to cold start
+                pass
     try:
-        res = SolverFactory("ipopt").solve(model, tee=False, load_solutions=False)
+        res = solver.solve(model, tee=False, load_solutions=False)
     except Exception:  # noqa: BLE001 — an option that cannot be solved is not offered
         return False
     if res.solver.termination_condition != TerminationCondition.optimal:
         return False
     model.solutions.load_from(res)
     return True
+
+
+def _max_ipopt_workers(n_tasks: int) -> int:
+    """Concurrent IPOPT subprocess workers (each runs outside Python's GIL)."""
+    if n_tasks <= 1:
+        return 1
+    return max(1, min(n_tasks, os.cpu_count() or 4, 8))
 
 
 def _disturbance(m):
@@ -682,41 +738,82 @@ def generate_near_optimal(model, prices: Prices, pext0: dict, qext0: dict, pct: 
                 break
             used |= set(option.moved)
     if "unit_ranges" in methods:
-        for g in _free_units(model):
-            low = high = None
+        free_u = _free_units(model)
+        ur_tasks = []
+        for g in free_u:
             for sense, word in ((1.0, "low"), (-1.0, "high")):
                 m = _bounded(model, prices, pext0, qext0, budget)
                 _replace_objective(m, sense * m.Pg_new[g] + 1e-4 * _disturbance(m))
-                option = add(m, f"{g} as {word} as it can be within the margin")
-                if option is not None:
-                    if word == "low":
-                        low = option.p[g]
-                    else:
-                        high = option.p[g]
-            if low is not None and high is not None:
-                ranges.append({"unit": g, "min_mw": round(low, 3), "max_mw": round(high, 3),
+                ur_tasks.append((g, word, m, f"{g} as {word} as it can be within the margin"))
+        ur_results: dict[tuple[str, str], Option | None] = {}
+        n_w = _max_ipopt_workers(len(ur_tasks))
+        if n_w > 1:
+            def _run_ur(item):
+                g_, word_, m_, why_ = item
+                return g_, word_, (capture(m_, "near_optimal_1") if solve(m_) else None), why_
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_w) as ex:
+                for g_, word_, opt_, why_ in ex.map(_run_ur, ur_tasks):
+                    ur_results[(g_, word_)] = opt_
+                    if opt_ is not None:
+                        pool.append((opt_, why_))
+        else:
+            for g_, word_, m_, why_ in ur_tasks:
+                opt_ = add(m_, why_)
+                ur_results[(g_, word_)] = opt_
+        for g in free_u:
+            lo_opt = ur_results.get((g, "low"))
+            hi_opt = ur_results.get((g, "high"))
+            if lo_opt is not None and hi_opt is not None:
+                ranges.append({"unit": g, "min_mw": round(lo_opt.p[g], 3), "max_mw": round(hi_opt.p[g], 3),
                                "cheapest_mw": round(best.p[g], 3), "schedule_mw": round(best.p0[g], 3)})
         import re
         ranges.sort(key=lambda r: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", r["unit"])])
     if "objectives" in methods:
-        bounded = _bounded(model, prices, pext0, qext0, budget)
-        for sid, word in (("fewest_units", "the fewest units"), ("least_import", "the least import"),
-                          ("most_headroom", "the most headroom")):
-            option = STRATEGY_FUNCTIONS[sid](bounded, best, prices, pext0, qext0)
-            if option is not None:
-                pool.append((option, f"{word} within the margin"))
-        m = _bounded(model, prices, pext0, qext0, budget)
-        _replace_objective(m, _disturbance(m))
-        add(m, "the least disturbance within the margin")
+        obj_specs = (("fewest_units", "the fewest units"), ("least_import", "the least import"),
+                     ("most_headroom", "the most headroom"))
+        # Clone each model on the main thread before parallel IPOPT execution.
+        obj_jobs = [(sid, word, _bounded(model, prices, pext0, qext0, budget)) for sid, word in obj_specs]
+        m_dist = _bounded(model, prices, pext0, qext0, budget)
+        _replace_objective(m_dist, _disturbance(m_dist))
+        n_w = _max_ipopt_workers(len(obj_jobs) + 1)
+        if n_w > 1:
+            def _run_obj(job):
+                sid_, word_, bnd_ = job
+                if sid_ is None:
+                    return (capture(bnd_, "near_optimal_1") if solve(bnd_) else None), word_
+                return STRATEGY_FUNCTIONS[sid_](bnd_, best, prices, pext0, qext0), f"{word_} within the margin"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_w) as ex:
+                for opt_, why_ in ex.map(_run_obj, [*obj_jobs, (None, "the least disturbance within the margin", m_dist)]):
+                    if opt_ is not None:
+                        pool.append((opt_, why_))
+        else:
+            for sid, word, bnd in obj_jobs:
+                option = STRATEGY_FUNCTIONS[sid](bnd, best, prices, pext0, qext0)
+                if option is not None:
+                    pool.append((option, f"{word} within the margin"))
+            add(m_dist, "the least disturbance within the margin")
     if "random" in methods:
         import random
         rng = random.Random(7)                   # seeded: the same question, the same alternatives
         units = _free_units(model)
+        rand_tasks = []
         for k in range(RANDOM_DIRECTIONS if units else 0):
             direction = {g: rng.uniform(-1.0, 1.0) for g in units}
             m = _bounded(model, prices, pext0, qext0, budget)
             _replace_objective(m, sum(direction[g] * m.Pg_new[g] for g in units) + 1e-4 * _disturbance(m))
-            add(m, f"a random direction ({k + 1})")
+            rand_tasks.append((m, f"a random direction ({k + 1})"))
+        n_w = _max_ipopt_workers(len(rand_tasks))
+        if n_w > 1:
+            def _run_rand(item):
+                m_, why_ = item
+                return (capture(m_, "near_optimal_1") if solve(m_) else None), why_
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_w) as ex:
+                for opt_, why_ in ex.map(_run_rand, rand_tasks):
+                    if opt_ is not None:
+                        pool.append((opt_, why_))
+        else:
+            for m_, why_ in rand_tasks:
+                add(m_, why_)
 
     # Farthest first: each pick the most different from everything shown.
     shown: list[tuple[Option, str]] = [(best, "")]
@@ -758,8 +855,20 @@ def generate(model, prices: Prices, pext0: dict, qext0: dict
     first = capture(model, "least_disturbance")
     found = [(first, action_cost(first, prices, pext0, qext0))]
     unavailable = []
-    for sid, fn in STRATEGY_FUNCTIONS.items():
-        option = fn(model, first, prices, pext0, qext0)
+    # Clone once per strategy on the calling thread, then solve independent IPOPT
+    # strategies concurrently across CPU cores (preserving deterministic order).
+    items = list(STRATEGY_FUNCTIONS.items())
+    n_w = _max_ipopt_workers(len(items))
+    if n_w > 1:
+        jobs = [(sid, fn, model.clone()) for sid, fn in items]
+        def _run_strat(job):
+            sid_, fn_, m_ = job
+            return sid_, fn_(m_, first, prices, pext0, qext0)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_w) as ex:
+            results = list(ex.map(_run_strat, jobs))
+    else:
+        results = [(sid, fn(model, first, prices, pext0, qext0)) for sid, fn in items]
+    for sid, option in results:
         if sid == "demand_response":
             if option is None and not hasattr(model, "LFlex"):
                 continue                                  # a study that cannot reduce loads: nothing to say
@@ -853,7 +962,7 @@ def deliverable(model, dispatch: dict) -> dict | None:
                 m.Pg_new[g].unfix()
             else:
                 m.Pg_new[g].fix(dispatch[g])
-        if not solve(m):
+        if not solve(m, warm_start=True):
             return None
         return sum(weights.get(g, 0.0) * float(value(m.Pg_new[g])) for g in moving)
 

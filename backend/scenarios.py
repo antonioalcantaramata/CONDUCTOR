@@ -96,28 +96,61 @@ def demo_reactive_csv(measurements: dict, seed: int = 7) -> bytes:
     timestamps = sorted(measurements)
     first = measurements[timestamps[0]]
     names = sorted(first["substation_name"].astype(str).unique())
-    pf_of = {n: float(rng.uniform(0.88, 0.98)) for n in names}
-    mean_load = {n: float(np.mean([measurements[t].set_index("substation_name").at[n, "consumption"]
-                                   for t in timestamps[:96]])) for n in names}
-    loaded = [n for n in names if mean_load[n] > 1e-6]
-    leading = min(loaded, key=lambda n: mean_load[n]) if loaded else None
-    gap_sub = max(loaded, key=lambda n: mean_load[n]) if loaded else None
-    gap_ticks = set(timestamps[200:212])                        # three hours on day 3
+    n_t = len(timestamps)
+    n_s = len(names)
+    name_to_col = {n: j for j, n in enumerate(names)}
+
+    pf_base = np.array([float(rng.uniform(0.88, 0.98)) for _ in names], dtype=np.float64)
+
+    # Extract consumption (p) and production (g) into (T, N) matrices once
+    p_mat = np.empty((n_t, n_s), dtype=np.float64)
+    g_mat = np.empty((n_t, n_s), dtype=np.float64)
+    for k, ts in enumerate(timestamps):
+        df = measurements[ts]
+        sub_vals = df["substation_name"].astype(str).to_numpy()
+        p_vals = df["consumption"].to_numpy(dtype=np.float64)
+        g_vals = df["production"].to_numpy(dtype=np.float64)
+        if len(sub_vals) == n_s and all(sub_vals[j] == names[j] for j in range(n_s)):
+            p_mat[k] = p_vals
+            g_mat[k] = g_vals
+        else:
+            for s_name, pv, gv in zip(sub_vals, p_vals, g_vals):
+                j = name_to_col.get(s_name)
+                if j is not None:
+                    p_mat[k, j] = pv
+                    g_mat[k, j] = gv
+
+    mean_load = p_mat[:min(96, n_t)].mean(axis=0)
+    loaded = [j for j in range(n_s) if mean_load[j] > 1e-6]
+    leading_idx = min(loaded, key=lambda j: mean_load[j]) if loaded else -1
+    gap_idx = max(loaded, key=lambda j: mean_load[j]) if loaded else -1
+
+    hours = np.array([int(ts[11:13]) + int(ts[14:16]) / 60.0 for ts in timestamps], dtype=np.float64)
+    drift = 0.015 * np.sin(2.0 * np.pi * (hours - 14.0) / 24.0)  # (T,)
+    pf_mat = np.clip(pf_base[None, :] - drift[:, None], 0.8, 0.995)
+    q_mat = p_mat * np.tan(np.arccos(pf_mat))
+    if leading_idx >= 0:
+        q_mat[:, leading_idx] = -0.15 * p_mat[:, leading_idx]
+
+    missing_mat = rng.random((n_t, n_s)) < 0.01
+    if gap_idx >= 0:
+        missing_mat[200:212, gap_idx] = True
+
+    tan_gen = math.tan(math.acos(0.95))
+    qg_mat = g_mat * tan_gen
+
     rows = ["timestamp,substation_name,consumption_mw,production_mw,consumption_mvar,production_mvar"]
     for k, ts in enumerate(timestamps):
-        hour = int(ts[11:13]) + int(ts[14:16]) / 60.0
-        drift = 0.015 * math.sin(2 * math.pi * (hour - 14) / 24)        # worse pf in the afternoon
-        frame = measurements[ts].set_index("substation_name")
-        for n in names:
-            p = float(frame.at[n, "consumption"])
-            g = float(frame.at[n, "production"])
-            pf = min(max(pf_of[n] - drift, 0.8), 0.995)
-            q = p * math.tan(math.acos(pf))
-            if n == leading:
-                q = -0.15 * p
-            missing = rng.random() < 0.01 or (n == gap_sub and ts in gap_ticks)
-            qc = "" if missing or p <= 1e-9 else f"{q:.4f}"
-            qg = f"{g * math.tan(math.acos(0.95)):.4f}" if g > 1e-9 else ""
+        p_row = p_mat[k]
+        g_row = g_mat[k]
+        q_row = q_mat[k]
+        qg_row = qg_mat[k]
+        m_row = missing_mat[k]
+        for j, n in enumerate(names):
+            p = p_row[j]
+            g = g_row[j]
+            qc = "" if m_row[j] or p <= 1e-9 else f"{q_row[j]:.4f}"
+            qg = f"{qg_row[j]:.4f}" if g > 1e-9 else ""
             rows.append(f"{ts},{n},{p:.6f},{g:.6f},{qc},{qg}")
     return ("\n".join(rows) + "\n").encode()
 
