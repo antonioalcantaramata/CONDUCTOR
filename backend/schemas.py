@@ -11,10 +11,8 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 try:
-    from backend import investigation as inv
     from backend.state import state as _state
 except ImportError:
-    import investigation as inv
     from state import state as _state
 
 
@@ -26,6 +24,8 @@ _STATIC_VM_UPPER = 1.05
 LOAD_PF_MIN = 0.5
 
 _REFERENCE_MODES = ("within_limits", "comfortable", "previous_day")
+_MAX_HYPOTHESES = 5
+_CLASSICAL_VIEWS = ("linear", "tracing")
 _LOOK_AHEAD_MAX_HOURS = 72
 _LOOK_AHEAD_EPISODES = 5
 
@@ -526,9 +526,9 @@ class InvestigateRequest(_NoOption, GridRequest):
         given = [h for h in value or [] if isinstance(h, dict) and (h.get("elements") or h.get("name"))]
         if not given:
             return None
-        if len(given) > inv.MAX_HYPOTHESES:
+        if len(given) > _MAX_HYPOTHESES:
             raise ValueError(
-                f"at most {inv.MAX_HYPOTHESES} hypotheses (each is one factor; the rest of the "
+                f"at most {_MAX_HYPOTHESES} hypotheses (each is one factor; the rest of the "
                 "changes form one more)."
             )
         out = []
@@ -557,9 +557,9 @@ class InvestigateRequest(_NoOption, GridRequest):
         if isinstance(value, str):
             value = [value]
         views = [str(v).strip().lower() for v in value or [] if str(v).strip()]
-        unknown = [v for v in views if v not in inv.CLASSICAL]
+        unknown = [v for v in views if v not in _CLASSICAL_VIEWS]
         if unknown:
-            raise ValueError(f"classical views are {list(inv.CLASSICAL)}, not {unknown}.")
+            raise ValueError(f"classical views are {list(_CLASSICAL_VIEWS)}, not {unknown}.")
         return views or None
 
     @field_validator("reference_mode")

@@ -238,11 +238,14 @@ proposal (see [Risk, uncertainty and capacity](risk-and-capacity.md#comparing-a-
 | What | Where |
 | --- | --- |
 | Loading, conversion, admittances, profiles | `backend/network_loader.py`, `backend/network_profiles/*.yaml` |
+| Shared state, RWLock, request schemas, and HTTP routers | `backend/state.py`, `backend/schemas.py`, `backend/routers/` |
+| Shared CIM UUID/text helpers and fast delta projection | `backend/cim_utils.py`, `backend/cim_changes.py` |
+| Dense 2D NumPy time-series store | `backend/timeseries_store.py` |
 | Unit models and names | `backend/generators.py` |
 | Finding an element by its name | `find`, `find_unit` in `backend/resolve.py`; `GET /api/network/resolve` |
 | Data to loads and units | `assign_load_values_from_measurements`, `assign_generators_values_from_measurements` in `backend/load_gen_assignment.py` |
 | Synthetic measurements and forecast | `generate`, `forecast` in `backend/synthetic_timeseries.py` |
-| The settings an operator can change, and their preview | `normalise_settings`, `preview` in `backend/synthetic_timeseries.py`; `/api/data/synthetic` in `backend/main_backend.py` |
+| The settings an operator can change, and their preview | `normalise_settings`, `preview` in `backend/synthetic_timeseries.py`; `/api/data/synthetic` in `backend/routers/network_cim.py` → `backend/main_backend.py` |
 | Data quality, the nominal point | `backend/data_quality.py`, `backend/nominal.py` |
 | One moment | `_assign_tick`, `_prepared_net`, `_resolve_tick` in `backend/main_backend.py` |
-| Proposals | `backend/sandbox.py`, `POST /api/proposals/edit`, `POST /api/proposals/compare` |
+| Proposals | `backend/sandbox.py`, `POST /api/proposals/edit`, `POST /api/proposals/compare` (`backend/routers/proposals.py`) |

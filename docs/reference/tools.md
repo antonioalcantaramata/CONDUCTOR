@@ -49,8 +49,8 @@ Advance simulation clock by N 15-min ticks or jump to target_timestamp.
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
-| `steps` | whole number | 15-min ticks to advance (default 1; ignored if target_timestamp set). |
 | `target_timestamp` | text | ISO timestamp or prefix to jump to (e.g. '2022-03-15 08'). |
+| `steps` | whole number | 15-min ticks to advance (default 1; ignored if target_timestamp set). |
 
 ### `get_current_conditions`
 
@@ -120,10 +120,10 @@ Full N-1 security sweep across all lines/trafos (or one CIM `scope`). With `opti
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
-| `scope` | text | CIM scope: voltage level ('20 kV'), feeder, or substation name (default: all). |
-| `option` | text | Optional corrective option ref from a prior optimize_flexibility(options=true) call (e.g. 'S2:cheapest'). Omit for normal schedule studies (never pass 'base' or 'none'). |
 | `vm_upper_pu` | number | Upper V limit, p.u. |
 | `vm_lower_pu` | number | Lower V limit, p.u. |
+| `option` | text | Optional corrective option ref from a prior optimize_flexibility(options=true) call (e.g. 'S2:cheapest'). Omit for normal schedule studies (never pass 'base' or 'none'). |
+| `scope` | text | CIM scope: voltage level ('20 kV'), feeder, or substation name (default: all). |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
 Also takes: `load_scaling_factor`, `max_line_loading_pct`, `max_trafo_loading_pct`, `network`, `load_power_factor`, `timestamp`.
@@ -134,13 +134,13 @@ Rank local sensitivities (d_per_mw, d_per_mvar) and relief needed per violated e
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
-| `vm_lower_pu` | number | Lower V limit, p.u. |
 | `vm_upper_pu` | number | Upper V limit, p.u. |
+| `vm_lower_pu` | number | Lower V limit, p.u. |
 | `top_n_sources` | whole number | Injections tested, largest first (default 20). |
 | `top_n_drivers` | whole number | Ranked drivers per violated element (default 5). |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
-Also takes: `max_line_loading_pct`, `max_trafo_loading_pct`, `load_scaling_factor`, `network`, `load_power_factor`, `timestamp`.
+Also takes: `load_scaling_factor`, `max_line_loading_pct`, `max_trafo_loading_pct`, `network`, `load_power_factor`, `timestamp`.
 
 ### `investigate`
 
@@ -148,15 +148,17 @@ Causal attribution via Shapley values over AC power flows: WHY an element (or 'a
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
+| `vm_upper_pu` | number | Upper V limit, p.u. |
+| `vm_lower_pu` | number | Lower V limit, p.u. |
 | `element` | text | Bus name, branch label, 'all', or omit if only one element violates. |
 | `element_type` | text | 'bus', 'line', or 'trafo' if ambiguous. |
 | `reference_timestamp` | text | Reference moment prefix (default: nearest earlier moment within limits). |
 | `reference_data_source` | text | Compare against other dataset ('forecasts'\|'measurements'), same moment. |
 | `reference_network` | text | Compare against another network ('base' or proposal id), same moment. |
-| `recurring` | true/false | Investigate every episode in window to test if cause recurs. |
-| `check_references` | true/false | Check robustness across alternative references (default: on if auto-picked). |
-| `classical` | list of `linear` / `tracing` | Optional classical views beside exact Shapley shares: 'linear', 'tracing'. |
 | `reference_mode` | `within_limits` / `comfortable` / `previous_day` | Auto-reference strategy (default 'within_limits'). |
+| `classical` | list of `linear` / `tracing` | Optional classical views beside exact Shapley shares: 'linear', 'tracing'. |
+| `check_references` | true/false | Check robustness across alternative references (default: on if auto-picked). |
+| `recurring` | true/false | Investigate every episode in window to test if cause recurs. |
 | `outage` | text | Line/trafo out in both states (N-1). |
 | `reference_outage` | text | Different reference outage, or 'none' for intact network. |
 | `start_timestamp` | text | Multi-moment window start prefix. |
@@ -164,11 +166,9 @@ Causal attribution via Shapley values over AC power flows: WHY an element (or 'a
 | `reference_start_timestamp` | text | Compared window start (default: preceding equal-length window). |
 | `reference_end_timestamp` | text | Compared window end. |
 | `hypotheses` | list of object | Up to 5 custom hypotheses [{name, elements}] (bus/unit/branch/tag/'external grid'/'demand'/'units'). |
-| `vm_lower_pu` | number | Lower V limit, p.u. |
-| `vm_upper_pu` | number | Upper V limit, p.u. |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
-Also takes: `max_line_loading_pct`, `max_trafo_loading_pct`, `load_scaling_factor`, `network`, `load_power_factor`, `timestamp`.
+Also takes: `load_scaling_factor`, `max_line_loading_pct`, `max_trafo_loading_pct`, `network`, `load_power_factor`, `timestamp`.
 
 ### `test_prevention`
 
@@ -179,9 +179,9 @@ Test whether a violation episode could have been avoided from its warning margin
 | `element` | text | Target bus/line/trafo (omit if only one violates). |
 | `element_type` | text | 'bus', 'line', or 'trafo'. |
 | `actions` | list of object | Up to 4 actions, each with unit and one change. |
-| `combine` | true/false | Also test all actions combined. |
 | `warning_margin` | number | Warning margin (default 0.01 p.u. or 10 pp). |
 | `outage` | text | Line/trafo out throughout. |
+| `combine` | true/false | Also test all actions combined. |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
 Also takes: `network`, `load_power_factor`, `timestamp`.
@@ -244,9 +244,9 @@ Scan forward without advancing the clock to find the worst timestamp for a stres
 | `metric` | text | 'violations' (default), 'slack_import', 'max_voltage', 'min_voltage', or 'max_loading'. |
 | `n_steps` | whole number | Ticks to scan from current position (omit for all remaining; 96=1d). |
 | `step_size` | whole number | Sample every Nth tick (default 1; 3–6 for fast preview). |
-| `data_source` | text | 'measurements'\|'forecasts'. Omitted: kept from earlier in this question. |
 | `vm_upper_pu` | number | Upper V limit, p.u. |
 | `vm_lower_pu` | number | Lower V limit, p.u. |
+| `data_source` | text | 'measurements'\|'forecasts'. Omitted: kept from earlier in this question. |
 
 Also takes: `max_line_loading_pct`, `max_trafo_loading_pct`, `network`, `load_power_factor`.
 
@@ -311,7 +311,15 @@ Solve N-0 AC OPF (SMFAE) to clear violations via generator redispatch. options=t
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
-| `options` | true/false | Return multiple corrective options instead of single dispatch. |
+| `disabled_generators` | list of text | Unit names forced offline. |
+| `opf_lambda_p` | number | OPF P deviation weight (default 0.01). |
+| `opf_lambda_q` | number | OPF Q deviation weight (default 0.001). |
+| `pg_max_overrides` | object | Per-unit max P, MW: {unit: MW}. |
+| `pg_min_overrides` | object | Per-unit min P, MW: {unit: MW}. |
+| `fixed_setpoints` | object | Pin units/slack to exact MW: {name: MW}. |
+| `opf_min_power_factor` | number | Min generator pf in OPF (default 0.95). |
+| `slack_q_max_mvar` | number | External-grid Q cap, Mvar (default: slack_max_mw). |
+| `opf_current_safety_margin` | number | OPF branch rating fraction (0–1, default 0.9). |
 | `hold_units` | list of text | In-service units kept at schedule (no instruction). |
 | `near_optimal` | true/false | With options=true: cheapest + diverse near-optimal alternatives. |
 | `near_optimal_pct` | number | Max % above cheapest (default 10). |
@@ -322,21 +330,13 @@ Solve N-0 AC OPF (SMFAE) to clear violations via generator redispatch. options=t
 | `n1_load_reduction` | true/false | Corrective: allow post-outage load reduction (default true). |
 | `near_optimal_methods` | list of `hsj` / `unit_ranges` / `objectives` / `random` | Alternative search methods (default all). |
 | `near_optimal_count` | whole number | Alternatives shown, 1–5 (default 5). |
+| `options` | true/false | Return multiple corrective options instead of single dispatch. |
 | `from_option` | text | Start from corrective option ref instead of schedule. |
-| `disabled_generators` | list of text | Unit names forced offline. |
-| `slack_q_max_mvar` | number | External-grid Q cap, Mvar (default: slack_max_mw). |
 | `vm_upper_pu` | number | OPF upper V bound, p.u. |
 | `vm_lower_pu` | number | OPF lower V bound, p.u. |
-| `opf_lambda_p` | number | OPF P deviation weight (default 0.01). |
-| `opf_lambda_q` | number | OPF Q deviation weight (default 0.001). |
-| `pg_max_overrides` | object | Per-unit max P, MW: {unit: MW}. |
-| `pg_min_overrides` | object | Per-unit min P, MW: {unit: MW}. |
-| `fixed_setpoints` | object | Pin units/slack to exact MW: {name: MW}. |
-| `opf_min_power_factor` | number | Min generator pf in OPF (default 0.95). |
-| `opf_current_safety_margin` | number | OPF branch rating fraction (0–1, default 0.9). |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
-Also takes: `branch_limits`, `load_scaling_factor`, `slack_max_mw`, `network`, `load_power_factor`, `timestamp`.
+Also takes: `load_scaling_factor`, `slack_max_mw`, `branch_limits`, `network`, `load_power_factor`, `timestamp`.
 
 ### `optimize_contingency`
 
@@ -346,12 +346,6 @@ Compute corrective AC OPF dispatch after one N-1 outage. Supports options, hold_
 | --- | --- | --- |
 | `element_type` (required) | text | 'line' or 'trafo'. |
 | `element_index` (required) | whole number | 0-based outage index from locate_network_element. |
-| `options` | true/false | Return multiple corrective options. |
-| `hold_units` | list of text | In-service units kept at schedule. |
-| `near_optimal` | true/false | Return near-optimal alternatives. |
-| `near_optimal_pct` | number | Max % above cheapest (default 10). |
-| `vm_upper_pu` | number | OPF upper V bound, p.u. |
-| `vm_lower_pu` | number | OPF lower V bound, p.u. |
 | `opf_lambda_p` | number | OPF P deviation weight (default 0.01). |
 | `opf_lambda_q` | number | OPF Q deviation weight (default 0.001). |
 | `pg_max_overrides` | object | Per-unit max P, MW: {unit: MW}. |
@@ -359,9 +353,15 @@ Compute corrective AC OPF dispatch after one N-1 outage. Supports options, hold_
 | `fixed_setpoints` | object | Pin units/slack to exact MW: {name: MW}. |
 | `opf_min_power_factor` | number | Min generator pf in OPF (default 0.95). |
 | `opf_current_safety_margin` | number | OPF branch rating fraction (0–1, default 0.9). |
+| `hold_units` | list of text | In-service units kept at schedule. |
+| `options` | true/false | Return multiple corrective options. |
+| `near_optimal` | true/false | Return near-optimal alternatives. |
+| `near_optimal_pct` | number | Max % above cheapest (default 10). |
+| `vm_upper_pu` | number | OPF upper V bound, p.u. |
+| `vm_lower_pu` | number | OPF lower V bound, p.u. |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
-Also takes: `branch_limits`, `load_scaling_factor`, `network`, `load_power_factor`, `timestamp`.
+Also takes: `load_scaling_factor`, `branch_limits`, `network`, `load_power_factor`, `timestamp`.
 
 ### `optimize_robust_flexibility`
 
@@ -369,19 +369,19 @@ Robust AC OPF under uncertainty: iterative back-off tightening ('heuristic', def
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
-| `opf_min_power_factor` | number | Min generator pf in OPF (default 0.95). |
-| `risk_target` | number | Target violation probability (default 0.05 = 95% confidence). |
 | `robust_method` | text | 'heuristic' (default) or 'scenario'. |
 | `sgen_sigma` | number | Renewable availability std dev (default 0.0; set only if requested). |
 | `load_sigma` | number | Load multiplier std dev (default 0.05). |
-| `confidence` | number | Deprecated alias for 1 - risk_target. |
 | `n_samples` | whole number | Pre-OPF Monte Carlo samples (default 200). |
-| `validation_samples` | whole number | Post-OPF validation samples (default: n_samples). |
+| `risk_target` | number | Target violation probability (default 0.05 = 95% confidence). |
+| `confidence` | number | Deprecated alias for 1 - risk_target. |
 | `vm_upper_pu` | number | Upper V limit, p.u. |
 | `vm_lower_pu` | number | Lower V limit, p.u. |
+| `opf_min_power_factor` | number | Min generator pf in OPF (default 0.95). |
 | `target_p_any` | number | Heuristic stop target override. |
 | `max_iter` | whole number | Max tighten-and-solve iterations (default 3). |
 | `min_improvement` | number | Min p_any improvement to continue (default 0.005). |
+| `validation_samples` | whole number | Post-OPF validation samples (default: n_samples). |
 | `alpha` | number | Deprecated alias for risk_target (scenario). |
 | `beta` | number | Scenario K confidence parameter (default 1e-3). |
 | `n_scenarios` | whole number | Explicit scenario count K. |
@@ -389,7 +389,7 @@ Robust AC OPF under uncertainty: iterative back-off tightening ('heuristic', def
 | `allowed_violation_fraction` | number | Scenario discard budget fraction (default 0.0). |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
-Also takes: `slack_max_mw`, `load_scaling_factor`, `max_line_loading_pct`, `max_trafo_loading_pct`, `network`, `load_power_factor`, `timestamp`.
+Also takes: `max_line_loading_pct`, `max_trafo_loading_pct`, `slack_max_mw`, `load_scaling_factor`, `network`, `load_power_factor`, `timestamp`.
 
 ### `compute_flexibility_envelope`
 
@@ -433,7 +433,7 @@ Compute deterministic or probabilistic hosting capacity (MW) at a bus (or 'all' 
 | `vm_lower_pu` | number | Lower V limit, p.u. |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
-Also takes: `timestamp`, `max_line_loading_pct`, `max_trafo_loading_pct`, `network`, `load_power_factor`.
+Also takes: `max_line_loading_pct`, `max_trafo_loading_pct`, `network`, `load_power_factor`, `timestamp`.
 
 ### `flexibility_over_time`
 
@@ -441,18 +441,18 @@ Multi-moment flexibility: study='hold' (how long an option holds), 'plan' (stead
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
-| `study` (required) | `hold` / `plan` / `security` |  |
-| `option` | text | hold: option ref (e.g. 'S3:cheapest'). |
 | `start` | text | plan/security: start moment (default: clock). |
 | `end` | text | plan/security: end moment. |
 | `hours` | number | Window hours without end (default 6). |
 | `moments` | whole number | plan/security: evenly spaced moments, 2–12 (default 6). |
-| `n1` | `preventive` / `corrective` / `both` | security: N-1 mode (default preventive). |
-| `screen_n1` | true/false | hold: run N-1 screen at each moment. |
+| `hold_units` | list of text | plan/security: units held at schedule. |
 | `objective` | `least_disturbance` / `cheapest` | plan objective. |
 | `steadiness` | number | plan: steadiness weight 0–10 (default 1). |
 | `ramp_pct_per_h` | number | plan: ramp limit, % capacity/h. |
-| `hold_units` | list of text | plan/security: units held at schedule. |
+| `study` (required) | `hold` / `plan` / `security` |  |
+| `option` | text | hold: option ref (e.g. 'S3:cheapest'). |
+| `n1` | `preventive` / `corrective` / `both` | security: N-1 mode (default preventive). |
+| `screen_n1` | true/false | hold: run N-1 screen at each moment. |
 | `data_source` | text | 'measurements'\|'forecasts'. Omitted: kept from earlier in this question. |
 
 Also takes: `load_scaling_factor`, `branch_limits`, `network`, `load_power_factor`.
@@ -465,19 +465,19 @@ Compute KPI-1/2/3, N-0/N-1 margins, deliverable/required flexibility, and action
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
-| `option` | text | Corrective option ref (e.g. 'S3:cheapest') to compare (default: cheapest). |
-| `n1` | `preventive` / `corrective` / `both` | Also compute N-1 security cost above cheapest (SCOPF; slower). |
-| `hold_units` | list of text | In-service units kept at schedule. |
 | `slack_q_max_mvar` | number | External-grid Q cap, Mvar (default: slack_max_mw). |
-| `vm_upper_pu` | number | OPF upper V bound, p.u. |
-| `vm_lower_pu` | number | OPF lower V bound, p.u. |
 | `pg_max_overrides` | object | Per-unit max P, MW: {unit: MW}. |
 | `pg_min_overrides` | object | Per-unit min P, MW: {unit: MW}. |
 | `fixed_setpoints` | object | Pin units/slack to exact MW: {name: MW}. |
 | `opf_current_safety_margin` | number | OPF branch rating fraction (0–1, default 0.9). |
+| `hold_units` | list of text | In-service units kept at schedule. |
+| `option` | text | Corrective option ref (e.g. 'S3:cheapest') to compare (default: cheapest). |
+| `n1` | `preventive` / `corrective` / `both` | Also compute N-1 security cost above cheapest (SCOPF; slower). |
+| `vm_upper_pu` | number | OPF upper V bound, p.u. |
+| `vm_lower_pu` | number | OPF lower V bound, p.u. |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
-Also takes: `branch_limits`, `load_scaling_factor`, `slack_max_mw`, `network`, `load_power_factor`, `timestamp`.
+Also takes: `slack_max_mw`, `branch_limits`, `load_scaling_factor`, `network`, `load_power_factor`, `timestamp`.
 
 ### `kpis_over_time`
 
@@ -489,14 +489,14 @@ Evaluate KPIs across a time window (measurements or forecasts); runs moments in 
 | `end` | text | Last moment. |
 | `hours` | number | Window hours without end (default 6, max 48). |
 | `moments` | whole number | Evenly spaced moments, 2–12 (default 6; endpoints kept). |
-| `option` | text | Corrective option ref (e.g. 'S3:cheapest') to compare (default: cheapest). |
-| `n1` | `preventive` / `corrective` / `both` | Also compute N-1 security cost above cheapest (SCOPF; slower). |
-| `hold_units` | list of text | In-service units kept at schedule. |
 | `vm_upper_pu` | number | OPF upper V bound, p.u. |
 | `vm_lower_pu` | number | OPF lower V bound, p.u. |
+| `hold_units` | list of text | In-service units kept at schedule. |
+| `option` | text | Corrective option ref (e.g. 'S3:cheapest') to compare (default: cheapest). |
+| `n1` | `preventive` / `corrective` / `both` | Also compute N-1 security cost above cheapest (SCOPF; slower). |
 | `data_source` | text | 'measurements'\|'forecasts'. Omitted: kept from earlier in this question. |
 
-Also takes: `branch_limits`, `load_scaling_factor`, `slack_max_mw`, `network`, `load_power_factor`.
+Also takes: `load_scaling_factor`, `branch_limits`, `slack_max_mw`, `network`, `load_power_factor`.
 
 ## What-if proposals
 
@@ -518,15 +518,15 @@ Compare base (or `against`) vs proposal (or up to 6 `proposals`) at the same ope
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
+| `vm_upper_pu` | number | Upper V limit, p.u. |
+| `vm_lower_pu` | number | Lower V limit, p.u. |
 | `proposal` | text | Proposal id to compare. |
-| `proposals` | list of text | Up to 6 proposal ids to rank. |
-| `against` | text | Reference proposal id instead of base. |
 | `study` | `rsa` / `n1` / `opf` / `scan` | 'rsa' (default), 'n1', 'opf', or 'scan' (window). |
+| `against` | text | Reference proposal id instead of base. |
+| `proposals` | list of text | Up to 6 proposal ids to rank. |
 | `start_timestamp` | text | scan: start prefix. |
 | `end_timestamp` | text | scan: end prefix. |
 | `step_size` | whole number | scan: every Nth tick. |
-| `vm_lower_pu` | number | Lower V limit, p.u. |
-| `vm_upper_pu` | number | Upper V limit, p.u. |
 | `data_source` | text | 'measurements'\|'forecasts'\|'nominal'. Omitted: kept from earlier in this question. |
 
 Also takes: `load_scaling_factor`, `max_line_loading_pct`, `max_trafo_loading_pct`, `load_power_factor`, `timestamp`.

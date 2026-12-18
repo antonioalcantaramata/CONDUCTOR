@@ -49,6 +49,7 @@ from ..config import (
 from .. import ratelimit as rl
 from ..errors import classify_error
 from .base import ModelResponse, ToolCall
+from .schema import to_gemini_tools
 
 logger = logging.getLogger(__name__)
 
@@ -224,7 +225,7 @@ class GeminiProvider:
             thinking.thinking_level = thinking_level.upper()
         return types.GenerateContentConfig(
             # None, not [], for a tool-less call (the suggestion agent).
-            tools=tools or None,
+            tools=to_gemini_tools(tools) if tools else None,
             system_instruction=system,
             temperature=0,
             thinking_config=thinking,

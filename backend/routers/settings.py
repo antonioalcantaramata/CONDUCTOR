@@ -171,6 +171,16 @@ def study_progress(job: str):
     return _mb().study_progress(job=job)
 
 
+@router.post("/api/progress/cancel_active")
+def cancel_active_studies():
+    return _mb().cancel_study_job(job=None)
+
+
+@router.post("/api/progress/{job}/cancel")
+def cancel_study_progress(job: str):
+    return _mb().cancel_study_job(job=job)
+
+
 @router.post("/api/eddk/fetch")
 def fetch_eddk_data(request: FetchDataRequest):
     return _mb().fetch_eddk_data(request)

@@ -69,8 +69,12 @@ try:
     from backend.state import (
         AppState as AppState,
         RWLock as RWLock,
+        StudyCancelledError as StudyCancelledError,
         StudyContext as StudyContext,
+        cancel_study as _cancel_study,
+        check_study_cancelled as _check_study_cancelled,
         current_study as _current_study,
+        is_study_cancelled as _is_study_cancelled,
         state as _state,
         study_scope as _study_scope,
         wrap_worker as _in_this_study,
@@ -138,8 +142,12 @@ except ImportError:
     from state import (
         AppState as AppState,
         RWLock as RWLock,
+        StudyCancelledError as StudyCancelledError,
         StudyContext as StudyContext,
+        cancel_study as _cancel_study,
+        check_study_cancelled as _check_study_cancelled,
         current_study as _current_study,
+        is_study_cancelled as _is_study_cancelled,
         state as _state,
         study_scope as _study_scope,
         wrap_worker as _in_this_study,
@@ -3092,6 +3100,7 @@ def _study_endpoint(mode: str = "read"):
             with lock_cm:
                 request = next((a for a in (*args, *kwargs.values()) if hasattr(a, "load_power_factor")), None)
                 assuming = next((a for a in (*args, *kwargs.values()) if hasattr(a, "assume_unit_sources")), None)
+                job_req = next((a for a in (*args, *kwargs.values()) if hasattr(a, "progress_id")), None)
                 ctx = StudyContext(
                     load_pf=getattr(request, "load_power_factor", None),
                     pf_used=False,
@@ -3100,9 +3109,13 @@ def _study_endpoint(mode: str = "read"):
                     renewables=None,
                     assumed_sources=getattr(assuming, "assume_unit_sources", None) or None,
                     first_tick_report=None,
+                    job_id=getattr(job_req, "progress_id", None),
                 )
                 with _study_scope(ctx):
-                    result = endpoint(*args, **kwargs)
+                    try:
+                        result = endpoint(*args, **kwargs)
+                    except StudyCancelledError as exc:
+                        raise HTTPException(status_code=499, detail=str(exc) or "Study cancelled by operator.")
                     if ctx.assumed_sources and isinstance(result, dict):
                         result.setdefault("assumed_unit_sources", _assumed_sources())
                     if ctx.tick_resolved and isinstance(result, dict):
@@ -7748,12 +7761,16 @@ def probabilistic_rsa(request: ProbabilisticRSARequest):
     l_lim_mc = request.max_line_loading_pct + _LIMIT_TOL
     t_lim_mc = request.max_trafo_loading_pct + _LIMIT_TOL
 
+    _cancel_ev_mc = getattr(_current_study(), "cancel_event", None)
+
     def _run_mc_chunk(indices_chunk: list[int]) -> list[tuple[int, dict | None]]:
         net_work = copy.deepcopy(net_base)
         has_sgen = len(net_work.sgen.index) > 0
         has_load = load_p0 is not None and len(net_work.load.index) > 0
         out_chunk: list[tuple[int, dict | None]] = []
         for i in indices_chunk:
+            if _cancel_ev_mc is not None and _cancel_ev_mc.is_set():
+                raise StudyCancelledError("Study cancelled by operator.")
             try:
                 if has_sgen:
                     sm_vec = np.where(renewable_mask, float(sgen_mults[i]), 1.0)
@@ -8468,6 +8485,8 @@ def _n1_sweep(net_copy, current_ts: str, vm_lower: float, vm_upper: float,
     line_names = {int(i): _line_display_name(net_copy, int(i)) for i in net_copy.line.index}
     trafo_names = {int(i): _trafo_display_name(net_copy, int(i)) for i in net_copy.trafo.index}
 
+    _cancel_ev_n1 = getattr(_current_study(), "cancel_event", None)
+
     def _run_outage_chunk(chunk: list[tuple[str, int]], shared_net=None):
         net_w = shared_net if shared_net is not None else copy.deepcopy(net_copy)
         c_violations: list[dict] = []
@@ -8475,6 +8494,8 @@ def _n1_sweep(net_copy, current_ts: str, vm_lower: float, vm_upper: float,
         c_non_conv: list[str] = []
         c_disc: list[dict] = []
         for el_type, idx in chunk:
+            if _cancel_ev_n1 is not None and _cancel_ev_n1.is_set():
+                raise StudyCancelledError("Study cancelled by operator.")
             table = net_w.line if el_type == "line" else net_w.trafo
             oc_name = line_names[idx] if el_type == "line" else trafo_names[idx]
             table.at[idx, "in_service"] = False
@@ -12530,6 +12551,19 @@ def study_progress(job: str):
             "elapsed_s": round(time.time() - entry["started"], 1)}
 
 
+def cancel_study_job(job: str | None = None):
+    """Cancel one running study (`job`) or every active study (`job=None`). Lock-free."""
+    res = _cancel_study(job)
+    if job:
+        _report_progress(job, cancelled=True)
+    else:
+        with _PROGRESS_LOCK:
+            for jid in res.get("jobs") or []:
+                if jid in _PROGRESS:
+                    _PROGRESS[jid]["cancelled"] = True
+    return res
+
+
 # Inside a study worker process: it computes and returns; saving to disk is
 # the parent's (two workers writing one file would race).
 _IN_WORKER = False
@@ -12682,24 +12716,46 @@ def _run_moments(request, ticks: list[str], job: str | None, moment=None) -> tup
         _report_progress(job, done=len(rows), total=len(ticks), last=last, workers=workers)
 
     note()
+    _check_study_cancelled(job)
     if workers > 1:
         import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
+        from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait as _wait_futures
         from concurrent.futures.process import BrokenProcessPool
+        pool = None
         try:
-            with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork"),
-                                     initializer=_worker_start) as pool:
-                futures = [pool.submit(_moment_in_worker, moment, request, ts) for ts in ticks]
-                for future in as_completed(futures):
+            pool = ProcessPoolExecutor(
+                workers, mp_context=multiprocessing.get_context("fork"), initializer=_worker_start
+            )
+            pending = {pool.submit(_moment_in_worker, moment, request, ts) for ts in ticks}
+            while pending:
+                if _is_study_cancelled(job):
+                    for f in pending:
+                        f.cancel()
+                    for proc in list((getattr(pool, "_processes", None) or {}).values()):
+                        try:
+                            proc.terminate()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    pool = None
+                    raise StudyCancelledError("Study cancelled by operator.")
+                done, pending = _wait_futures(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                for future in done:
                     ts, row, created = future.result()
                     rows[ts] = _renamed_refs(row, _adopt_option_sets(created))
                     note()
+        except StudyCancelledError:
+            raise
         except (BrokenProcessPool, OSError, RuntimeError):
             logging.getLogger(__name__).warning("Study workers failed; finishing in turn.", exc_info=True)
             workers = 1
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
         _save_option_sets()
     for ts in ticks:
         if ts not in rows:
+            _check_study_cancelled(job)
             rows[ts], _created = moment(request, ts)
             note()
     return [rows[ts] for ts in ticks], workers

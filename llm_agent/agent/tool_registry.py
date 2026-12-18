@@ -25,7 +25,7 @@ renderer. `tests/test_tool_registry.py` fails while any of them is missing.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Any, Callable, NamedTuple
 
 # What a call changes.
 READS = "reads"                          # reads data or runs a study; changes nothing
@@ -212,3 +212,29 @@ def expand_hidden(entries) -> frozenset[str]:
         else:
             raise ValueError(f"Unknown tool {entry!r}")
     return frozenset(out)
+
+
+# ---------------------------------------------------------------------------
+# Declarative @register_tool metadata hook (single source of truth)
+# ---------------------------------------------------------------------------
+
+REGISTERED_HANDLERS: dict[str, Callable[..., Any]] = {}
+
+
+def register_tool(
+    name: str,
+    *,
+    meta: Tool | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Bind a tool callable to `tool_registry` (and optionally register its `Tool` row).
+
+    Existing built-in tools already declare their row in `REGISTRY` above;
+    extensions or newly added tools can pass `meta=Tool(...)` to register
+    metadata and implementation in one decorator.
+    """
+    def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        if meta is not None:
+            REGISTRY[name] = meta
+        REGISTERED_HANDLERS[name] = fn
+        return fn
+    return _decorator

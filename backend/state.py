@@ -20,9 +20,14 @@ from __future__ import annotations
 
 import contextvars
 import threading
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
+
+
+class StudyCancelledError(RuntimeError):
+    """Raised cooperatively when an in-flight study is cancelled by the operator."""
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +194,8 @@ class StudyContext:
     assumed_sources: dict | None = None
     first_tick_report: dict | None = None
     model_sink: dict | None = None
+    cancel_event: threading.Event | None = None
+    job_id: str | None = None
     _merge_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def merge_from(self, child: "StudyContext") -> None:
@@ -207,6 +214,60 @@ _STUDY_CTX: contextvars.ContextVar[StudyContext | None] = contextvars.ContextVar
     "conductor_study_context", default=None
 )
 
+_ACTIVE_CANCELS_LOCK = threading.Lock()
+_ACTIVE_CANCELS: dict[str, threading.Event] = {}
+
+
+def register_study_cancel(job_id: str | None = None) -> tuple[str, threading.Event]:
+    """Register an active study's cancellation event; returns `(token, event)`."""
+    token = job_id or f"study_{uuid.uuid4().hex[:12]}"
+    with _ACTIVE_CANCELS_LOCK:
+        # Reuse an already-flagged event if cancel arrived just before registration.
+        ev = _ACTIVE_CANCELS.get(token)
+        if ev is None:
+            ev = threading.Event()
+            _ACTIVE_CANCELS[token] = ev
+        return token, ev
+
+
+def unregister_study_cancel(token: str | None) -> None:
+    if not token:
+        return
+    with _ACTIVE_CANCELS_LOCK:
+        _ACTIVE_CANCELS.pop(token, None)
+
+
+def cancel_study(job_id: str | None = None) -> dict[str, Any]:
+    """Signal cancellation for one `job_id` or for all active studies when `job_id is None`."""
+    with _ACTIVE_CANCELS_LOCK:
+        if job_id:
+            ev = _ACTIVE_CANCELS.get(job_id)
+            if ev is None:
+                ev = threading.Event()
+                _ACTIVE_CANCELS[job_id] = ev
+            ev.set()
+            return {"ok": True, "cancelled": 1, "jobs": [job_id]}
+        jobs = list(_ACTIVE_CANCELS.keys())
+        for ev in _ACTIVE_CANCELS.values():
+            ev.set()
+        return {"ok": True, "cancelled": len(jobs), "jobs": jobs}
+
+
+def is_study_cancelled(job_id: str | None = None) -> bool:
+    ctx = _STUDY_CTX.get()
+    if ctx is not None and ctx.cancel_event is not None and ctx.cancel_event.is_set():
+        return True
+    if job_id:
+        with _ACTIVE_CANCELS_LOCK:
+            ev = _ACTIVE_CANCELS.get(job_id)
+            return bool(ev is not None and ev.is_set())
+    return False
+
+
+def check_study_cancelled(job_id: str | None = None) -> None:
+    if is_study_cancelled(job_id):
+        raise StudyCancelledError("Study cancelled by operator.")
+
 
 def current_study() -> StudyContext | None:
     return _STUDY_CTX.get()
@@ -222,36 +283,72 @@ def ensure_study() -> StudyContext:
 
 @contextmanager
 def study_scope(ctx: StudyContext) -> Iterator[StudyContext]:
+    reg_token: str | None = None
+    if ctx.cancel_event is None:
+        reg_token, ctx.cancel_event = register_study_cancel(ctx.job_id)
     token = _STUDY_CTX.set(ctx)
     try:
         yield ctx
     finally:
         _STUDY_CTX.reset(token)
+        if reg_token is not None:
+            unregister_study_cancel(reg_token)
 
 
 def wrap_worker(fn: Callable) -> Callable:
     """Wrap a callable for a worker thread so it inherits the active `StudyContext`
-    and merges back reactive-power / tick-report observations safely."""
+    (or legacy thread-local `_study` fallback) and merges observations back safely."""
     parent = _STUDY_CTX.get()
+    fallback_snap = None
+    fallback_dict = None
+    if parent is None:
+        fb = object.__getattribute__(state.study_proxy, "_fallback")
+        if fb.__dict__:
+            fallback_dict = fb.__dict__
+            fallback_snap = dict(fallback_dict)
 
     def run(*args, **kwargs):
-        if parent is None:
-            return fn(*args, **kwargs)
-        child = StudyContext(
-            load_pf=parent.load_pf,
-            pf_used=False,
-            q_share=None,
-            tick_resolved=None,
-            renewables=None,
-            assumed_sources=parent.assumed_sources,
-            first_tick_report=None,
-            model_sink=parent.model_sink,
-        )
-        with study_scope(child):
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                parent.merge_from(child)
+        if parent is not None:
+            child = StudyContext(
+                load_pf=parent.load_pf,
+                pf_used=False,
+                q_share=None,
+                tick_resolved=None,
+                renewables=None,
+                assumed_sources=parent.assumed_sources,
+                first_tick_report=None,
+                model_sink=parent.model_sink,
+                cancel_event=parent.cancel_event,
+                job_id=parent.job_id,
+            )
+            with study_scope(child):
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    parent.merge_from(child)
+        if fallback_snap is not None and fallback_dict is not None:
+            child = StudyContext(
+                load_pf=fallback_snap.get("load_pf"),
+                pf_used=False,
+                q_share=None,
+                tick_resolved=None,
+                renewables=fallback_snap.get("renewables"),
+                assumed_sources=fallback_snap.get("assumed_sources"),
+                first_tick_report=None,
+            )
+            with study_scope(child):
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    if child.pf_used:
+                        fallback_dict["pf_used"] = True
+                        if child.q_share:
+                            seen = fallback_dict.get("q_share") or child.q_share
+                            fallback_dict["q_share"] = (
+                                min(seen[0], child.q_share[0]),
+                                max(seen[1], child.q_share[1]),
+                            )
+        return fn(*args, **kwargs)
 
     return run
 

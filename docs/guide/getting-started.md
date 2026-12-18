@@ -62,7 +62,7 @@ Click **Start CONDUCTOR**.
 
 ## The app
 
-- **Header:** *Upload Network*, *Upload Data* and *Info*.
+- **Header:** *Upload Network*, *Upload Data* and *Info* (native dialogs for loading networks, measurements, forecasts, or advanced admittance tables).
 - **Sidebar:** the **operating point** (which moment of the data the studies
   use; see [Data and the operating point](data-and-operating-point.md)), your
   **proposals**, **settings** (scenario, model, answer checks, advisor),
@@ -87,10 +87,13 @@ loaded):
 - *What is the hosting capacity at the most heavily loaded bus?*
 - *What if we connect a 20 MW data centre at Bus 9?*
 
-While it works, a status box shows each study as it runs. The answer comes
-with a card, **What backs this answer** — the evidence behind each claim,
-anything worth checking, and in its details what ran and where each figure
-came from — and its charts; see [Reading an answer](reading-an-answer.md).
+While it works, a status box shows each study as it runs and the written answer
+streams incrementally as soon as the studies finish. A **Stop** button beside
+the busy bar cancels long-running studies (Monte Carlo, N-1 screens, multi-period
+plans, or Deep Research) cleanly and propagates cancellation to the backend.
+The answer comes with a card, **What backs this answer** — the evidence behind
+each claim, anything worth checking, and in its details what ran and where each
+figure came from — and its charts; see [Reading an answer](reading-an-answer.md).
 
 ## Stopping
 

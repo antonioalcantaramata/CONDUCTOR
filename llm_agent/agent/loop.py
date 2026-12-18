@@ -351,6 +351,7 @@ def run_agent_turn(
     reading_check: bool | str | None = None,
     deep: bool = False,
     on_text_chunk: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str, list]:
     """
     Execute one user turn in the digital twin agentic loop.
@@ -486,9 +487,16 @@ def run_agent_turn(
     cached_network_facts: dict | None = None
     cached_cim_ctx: dict | None = None
 
+    def _check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            if on_event:
+                on_event("cancelled", {"reason": "Study cancelled by operator."})
+            raise _tools_module.TurnCancelledError("Study cancelled by operator.")
+
     try:
-        with _tools_module.capture_results(turn_captured_results):
+        with _tools_module.with_cancel_event(cancel_event), _tools_module.capture_results(turn_captured_results):
             while turns_used < max_turns and stuck_on is None:
+                _check_cancelled()
                 turns_used += 1
                 logger.debug("Agent turn %d / %d", turns_used, max_turns)
 
@@ -505,13 +513,17 @@ def run_agent_turn(
 
                 started = time.perf_counter()
                 if on_text_chunk is not None:
+                    def _stream_chunk(delta: str) -> None:
+                        _check_cancelled()
+                        on_text_chunk(delta)
+
                     response = call_provider(
                         provider,
                         messages=_messages_for_model(history, turn_start),
                         tools=tools_for_model(),
                         system=system_prompt,
                         on_event=_watch,
-                        on_text_chunk=on_text_chunk,
+                        on_text_chunk=_stream_chunk,
                     )
                 else:
                     response = provider.chat(
@@ -520,6 +532,7 @@ def run_agent_turn(
                         system=system_prompt,
                         on_event=_watch,
                     )
+                _check_cancelled()
                 model_calls += 1
                 timing["model_s"] += time.perf_counter() - started
                 timing["waited_for_rate_limit"] = timing["waited_for_rate_limit"] or bool(waited)
@@ -798,6 +811,8 @@ def run_agent_turn(
                             if on_event:
                                 on_event("tool_done", {"name": tool_name, "result": result,
                                                        "duration_s": round(ran_s, 3)})
+                        except _tools_module.TurnCancelledError:
+                            raise
                         except Exception as exc:  # noqa: BLE001
                             logger.exception("Tool %s raised an exception", tool_name)
                             result = {"error": str(exc), "tool": tool_name}
@@ -866,6 +881,13 @@ def run_agent_turn(
                 else:
                     final_text = (final_text + "\n\n" + note + ". The last partial result is shown above.").strip()
                     turn_status = "repeated_failure" if stuck_on else "max_turns_exceeded"
+
+    except _tools_module.TurnCancelledError as exc:
+        runner_error = str(exc) or "Study cancelled by operator."
+        turn_status = "cancelled"
+        error_classification = "cancelled"
+        logger.info("Agent turn cancelled by operator.")
+        raise
 
     except RuntimeError as exc:
         # User-friendly error from retry logic

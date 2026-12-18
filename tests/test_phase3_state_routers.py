@@ -139,7 +139,7 @@ def test_all_nine_routers_registered_as_sync_endpoints():
     routes = [
         r for mod in router_modules for r in mod.router.routes if isinstance(r, APIRoute)
     ]
-    assert len(routes) == 75
+    assert len(routes) == 77
 
     # OpenAPI schema generated from mb.app exposes every path across all 9 routers
     schema = mb.app.openapi()
@@ -147,7 +147,7 @@ def test_all_nine_routers_registered_as_sync_endpoints():
         len([m for m in methods if m in ("get", "post", "put", "delete", "patch")])
         for methods in schema["paths"].values()
     )
-    assert op_count == 75
+    assert op_count == 77
 
     tags = {t for r in routes for t in (r.tags or ())}
     expected_tags = {

@@ -1,1672 +1,915 @@
 """
-tool_schemas.py — Gemini FunctionDeclaration schemas for the digital twin tools.
+tool_schemas.py — Neutral JSON Schema tool declarations derived from
+`backend/schemas.py` Pydantic models and `tool_registry.py` metadata.
 
 Every schema here is sent on every request, so description length is a running
-cost: measured when there were twenty-two tools, they were ~11.9k tokens of
-each prompt (~13.8k before the October 2026 trim of repeated OPF parameter
-advice, "Returns:" field lists and example-question lists); there are more
-tools now, and that figure has not been re-measured. This is the compacted
-form, kept after a trial
-against a longer version — descriptions were tightened and grid-specific facts
-(substation names included) removed, deferring to the system prompt,
-which is rebuilt from live backend constants and therefore describes the
-network actually loaded. Schemas are built once at import and cannot follow an
-upload.
+cost. Descriptions are compacted and grid-specific facts (substation names,
+slack-bus names) live only in the dynamic system prompt rebuilt from live
+backend constants on every turn.
+
+No `google.genai` dependency exists in this module: tools are stored as neutral
+`ToolBundle` / `ToolDeclaration` / `ToolSchema` objects. OpenAI, Anthropic,
+Ollama, and OpenAI-compatible providers consume `to_json_schema_tools(TOOLS)`
+directly; only `GeminiProvider` converts them lazily via `to_gemini_tools`.
 
 Exports:
-  TOOLS: list           — passable directly to genai.GenerativeModel(tools=TOOLS)
-  TOOL_DISPATCH: dict   — maps schema name → implementation in tools.py
+  TOOLS: list[ToolBundle]          — neutral tool declarations (filtered by `tools_for_model()`)
+  JSON_SCHEMA_TOOLS: list[dict]    — OpenAI/JSON Schema view of `TOOLS`
+  TOOL_DISPATCH: dict[str, Callable] — maps tool name → implementation in `tools.py`
 """
 
 from __future__ import annotations
 
-from typing import Callable
-
-from google import genai
+import pathlib
+import sys
+from typing import Any, Callable
 
 from . import tools
-from .tool_registry import POINT, REGISTRY
+from .providers.schema import (
+    ToolBundle,
+    ToolDeclaration,
+    ToolSchema,
+    properties_from_pydantic,
+    to_json_schema_tools,
+)
+from .tool_registry import POINT, REGISTERED_HANDLERS, REGISTRY
 
-# Tool schemas are built once at import, so anything grid-specific baked in here
-# is frozen to whatever network happened to be the default — it does NOT follow
-# the network the user actually loads. Substation names and the slack-bus name
-# therefore live only in the system prompt, which is rebuilt from live backend
-# constants on every turn (see system_prompt.build_system_prompt). Descriptions
-# below point at it rather than repeating values that would go stale and
-# contradict it.
+# Ensure the repository root is importable so `backend.schemas` is available
+# regardless of whether the process started from repo root or `llm_agent/`.
+_REPO_ROOT = str(pathlib.Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from backend import schemas as _bs  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Compact shared descriptions & property builders
+# ---------------------------------------------------------------------------
+
 _NAMES_FROM_PROMPT = "Exact substation name from system prompt."
-
 _SLACK_FROM_PROMPT = "the external-grid slack"
 
 _LOAD_SCALING_DESC = "Load multiplier (1.0 = as measured)."
-
 _SLACK_MAX_MW_DESC = "External-grid P cap, MW (±); 0 = islanded."
-
 _SLACK_Q_MAX_MVAR_DESC = "External-grid Q cap, Mvar (default: slack_max_mw)."
-
 _ELEMENT_TYPE_DESC = "'line' or 'trafo'."
-
 _DISABLED_GEN_DESC = "Unit names forced offline."
-
 _OPF_VM_UPPER_DESC = "OPF upper V bound, p.u."
-
 _OPF_VM_LOWER_DESC = "OPF lower V bound, p.u."
-
 _OPF_LAMBDA_P_DESC = "OPF P deviation weight (default 0.01)."
-
 _OPF_LAMBDA_Q_DESC = "OPF Q deviation weight (default 0.001)."
-
 _FIXED_SETPOINTS_DESC = "Pin units/slack to exact MW: {name: MW}."
-
 _PG_MAX_OVERRIDES_DESC = "Per-unit max P, MW: {unit: MW}."
-
+_PG_MIN_OVERRIDES_DESC = "Per-unit min P, MW: {unit: MW}."
 _BRANCH_LIMITS_DESC = "Per-branch rating cap, %: {name/tag: %} (10–100)."
 _OPTION_DESC = (
     "Optional corrective option ref from a prior optimize_flexibility(options=true) call "
     "(e.g. 'S2:cheapest'). Omit for normal schedule studies (never pass 'base' or 'none')."
 )
-
-_PG_MIN_OVERRIDES_DESC = "Per-unit min P, MW: {unit: MW}."
-
 _MIN_PF_DESC = "Min generator pf in OPF (default 0.95)."
-
 _CURRENT_SAFETY_MARGIN_DESC = "OPF branch rating fraction (0–1, default 0.9)."
-
-# Shared by most tools: full semantics declared once in system prompt.
 _VM_UPPER_DESC = "Upper V limit, p.u."
 _VM_LOWER_DESC = "Lower V limit, p.u."
 _MAX_LINE_LOADING_DESC = "Line limit, %."
 _MAX_TRAFO_LOADING_DESC = "Trafo limit, %."
 
+# Shared operating-point arguments injected from `tool_registry.REGISTRY`.
+_DATA_SOURCE_SCHEMA_DESC = "'measurements'|'forecasts'. Omitted: kept from earlier in this question."
+_POINT_DATA_SOURCE_SCHEMA_DESC = "'measurements'|'forecasts'|'nominal'. Omitted: kept from earlier in this question."
+_LOAD_PF_SCHEMA_DESC = "Load pf (0.5–1). Omitted: kept from earlier in this question."
+_TIMESTAMP_SCHEMA_DESC = "ISO prefix. Omitted: kept from earlier in this question."
+_NETWORK_SCHEMA_DESC = "'base' or proposal id. Omitted: kept from earlier in this question."
 
 
-def _str_prop(description: str) -> dict:
-    return {"type": "string", "description": description}
+def _str_prop(description: str = "", *, enum: list[str] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"type": "string"}
+    if description:
+        out["description"] = description
+    if enum is not None:
+        out["enum"] = enum
+    return out
 
 
-def _num_prop(description: str) -> dict:
-    return {"type": "number", "description": description}
+def _num_prop(description: str = "") -> dict[str, Any]:
+    return {"type": "number", "description": description} if description else {"type": "number"}
 
 
-def _int_prop(description: str) -> dict:
-    return {"type": "integer", "description": description}
+def _int_prop(description: str = "") -> dict[str, Any]:
+    return {"type": "integer", "description": description} if description else {"type": "integer"}
 
 
-def _bool_prop(description: str) -> dict:
-    return {"type": "boolean", "description": description}
+def _bool_prop(description: str = "") -> dict[str, Any]:
+    return {"type": "boolean", "description": description} if description else {"type": "boolean"}
 
 
-def _arr_str_prop(description: str) -> dict:
-    return {"type": "array", "items": {"type": "string"}, "description": description}
+def _obj_prop(description: str = "", *, properties: dict[str, Any] | None = None,
+              required: list[str] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"type": "object"}
+    if description:
+        out["description"] = description
+    if properties is not None:
+        out["properties"] = properties
+    if required:
+        out["required"] = required
+    return out
+
+
+def _arr_str_prop(description: str = "", *, enum: list[str] | None = None) -> dict[str, Any]:
+    items: dict[str, Any] = {"type": "string"}
+    if enum is not None:
+        items["enum"] = enum
+    out: dict[str, Any] = {"type": "array", "items": items}
+    if description:
+        out["description"] = description
+    return out
+
+
+def _arr_obj_prop(properties: dict[str, Any], *, required: list[str] | None = None,
+                  description: str = "") -> dict[str, Any]:
+    item = _obj_prop(properties=properties, required=required)
+    out: dict[str, Any] = {"type": "array", "items": item}
+    if description:
+        out["description"] = description
+    return out
+
+
+# Reusable description bundles (paired with `backend/schemas.py` field types)
+_LIMIT_DESCS = {
+    "vm_upper_pu": _VM_UPPER_DESC,
+    "vm_lower_pu": _VM_LOWER_DESC,
+    "max_line_loading_pct": _MAX_LINE_LOADING_DESC,
+    "max_trafo_loading_pct": _MAX_TRAFO_LOADING_DESC,
+}
+
+_GRID_DESCS = {
+    "load_scaling_factor": _LOAD_SCALING_DESC,
+    **_LIMIT_DESCS,
+}
+
+_OPF_COMMON_DESCS = {
+    "load_scaling_factor": _LOAD_SCALING_DESC,
+    "opf_lambda_p": _OPF_LAMBDA_P_DESC,
+    "opf_lambda_q": _OPF_LAMBDA_Q_DESC,
+    "pg_max_overrides": _PG_MAX_OVERRIDES_DESC,
+    "pg_min_overrides": _PG_MIN_OVERRIDES_DESC,
+    "fixed_setpoints": _FIXED_SETPOINTS_DESC,
+    "opf_min_power_factor": _MIN_PF_DESC,
+    "opf_current_safety_margin": _CURRENT_SAFETY_MARGIN_DESC,
+    "branch_limits": _BRANCH_LIMITS_DESC,
+}
+
+_OPF_V_OVERRIDES = {
+    "vm_upper_pu": _num_prop(_OPF_VM_UPPER_DESC),
+    "vm_lower_pu": _num_prop(_OPF_VM_LOWER_DESC),
+}
+
+
+def _declare(
+    name: str,
+    description: str,
+    *,
+    model: type | None = None,
+    descs: dict[str, str] | None = None,
+    props: dict[str, dict[str, Any]] | None = None,
+    overrides: dict[str, dict[str, Any]] | None = None,
+    required: list[str] | None = None,
+    exclude: set[str] | None = None,
+) -> ToolDeclaration:
+    """Build one neutral `ToolDeclaration` (optionally derived from a Pydantic model)."""
+    raw_props: dict[str, dict[str, Any]] = {}
+    if model is not None:
+        raw_props.update(
+            properties_from_pydantic(
+                model,
+                descs or {},
+                exclude=exclude,
+                overrides=overrides,
+            )
+        )
+    if props:
+        raw_props.update(props)
+
+    # Inject shared operating-point arguments declared in `tool_registry.REGISTRY`.
+    row = REGISTRY[name]
+    if row.network and "network" not in raw_props:
+        raw_props["network"] = _str_prop(_NETWORK_SCHEMA_DESC)
+    if row.load_pf and "load_power_factor" not in raw_props:
+        raw_props["load_power_factor"] = _num_prop(_LOAD_PF_SCHEMA_DESC)
+    if row.data_source and "data_source" not in raw_props:
+        raw_props["data_source"] = _str_prop(
+            _POINT_DATA_SOURCE_SCHEMA_DESC if row.data_source == POINT else _DATA_SOURCE_SCHEMA_DESC
+        )
+    if row.timestamp and "timestamp" not in raw_props:
+        raw_props["timestamp"] = _str_prop(_TIMESTAMP_SCHEMA_DESC)
+
+    schema = ToolSchema.from_dict({
+        "type": "object",
+        "properties": raw_props,
+        **({"required": list(required)} if required else {}),
+    })
+    return ToolDeclaration(name=name, description=description, parameters=schema)
 
 
 # ---------------------------------------------------------------------------
-# FunctionDeclaration builders
+# Complex nested item schemas (used by edit_proposal, investigation, settings)
 # ---------------------------------------------------------------------------
 
-_locate_network_element = genai.types.FunctionDeclaration(
-    name="locate_network_element",
-    description=(
-        "Look up one bus, line, or transformer by name: type, connections, and element_index. "
-        "Call BEFORE tools taking element_type/element_index (never guess indices). Topology only."
+_EDIT_ITEM_PROPS: dict[str, dict[str, Any]] = {
+    "op": _str_prop(enum=[
+        "add_load", "add_generator", "add_shunt", "reinforce_line", "upgrade_trafo",
+        "add_bus_with_connection", "add_bus_with_transformer", "set_in_service",
+        "set_parameter", "add_line", "add_trafo", "move_element", "scale",
+        "set_switch", "include_proposal",
+    ]),
+    "name": _str_prop("Unique element/bus name (optional on add_line/add_trafo)."),
+    "bus": _str_prop("add_load/generator/shunt: bus name or index."),
+    "p_mw": _num_prop("add_load peak MW; add_generator (dispatchable) output MW."),
+    "pf": _num_prop("Power factor (add_load default 0.95; add_generator default 1.0)."),
+    "leading": _bool_prop("add_load: true = leading pf."),
+    "profile": _str_prop("add_load profile.", enum=["flat", "follow_bus", "shift"]),
+    "follow": _str_prop("follow_bus: reference bus."),
+    "start_hour": _int_prop("shift: start hour (0–23)."),
+    "end_hour": _int_prop("shift: end hour (1–24)."),
+    "p_max_mw": _num_prop("add_generator: capacity MW."),
+    "p_min_mw": _num_prop("add_generator: min MW (default 0)."),
+    "kind": _str_prop("add_generator or add_shunt kind.",
+                      enum=["dispatchable", "pv", "wind", "capacitor", "reactor"]),
+    "control": _str_prop("add_generator reactive control.", enum=["voltage", "power_factor", "fixed_q"]),
+    "vm_pu": _num_prop("add_generator (voltage): setpoint p.u."),
+    "q_min_mvar": _num_prop("add_generator (voltage): min Q Mvar."),
+    "q_max_mvar": _num_prop("add_generator (voltage): max Q Mvar."),
+    "absorbing": _bool_prop("add_generator (power_factor): absorbs Q."),
+    "dispatchable": _bool_prop("add_generator: OPF may move P (default true)."),
+    "q_mvar": _num_prop("add_shunt / add_generator (fixed_q): Mvar."),
+    "line": _str_prop("reinforce_line: line name/index."),
+    "factor": _num_prop("reinforce_line or scale multiplier (0–10)."),
+    "trafo": _str_prop("upgrade_trafo: trafo name/index."),
+    "new_sn_mva": _num_prop("upgrade_trafo: new MVA rating."),
+    "connect_to": _str_prop("add_bus_with_connection/transformer: existing bus."),
+    "vn_kv": _num_prop("add_bus_with_transformer: new bus kV."),
+    "length_km": _num_prop("Line length km (optional on add_bus_with_transformer)."),
+    "line_like": _str_prop("Existing line to copy conductor from."),
+    "std_type": _str_prop("add_line/bus_with_connection: pandapower line std_type."),
+    "line_std_type": _str_prop("add_bus_with_transformer: line std_type."),
+    "trafo_like": _str_prop("New trafo: existing trafo to copy."),
+    "trafo_std_type": _str_prop("New trafo: pandapower std_type."),
+    "sn_mva": _num_prop("New trafo: MVA/unit."),
+    "vk_percent": _num_prop("New trafo: vk %."),
+    "vkr_percent": _num_prop("New trafo: vkr %."),
+    "pfe_kw": _num_prop("New trafo: iron loss kW."),
+    "i0_percent": _num_prop("New trafo: i0 %."),
+    "shift_degree": _num_prop("New trafo: phase shift °."),
+    "vn_hv_kv": _num_prop("New trafo: rated HV kV."),
+    "vn_lv_kv": _num_prop("New trafo: rated LV kV."),
+    "tap_side": _str_prop("New trafo: tap side.", enum=["hv", "lv"]),
+    "tap_step_percent": _num_prop("New trafo: %/tap."),
+    "tap_min": _int_prop("New trafo: min tap."),
+    "tap_max": _int_prop("New trafo: max tap."),
+    "tap_pos": _int_prop("New trafo: tap pos."),
+    "parallel": _int_prop("New trafo/add_line: parallel units (1–4)."),
+    "max_loading_percent": _num_prop("New trafo: loading limit %."),
+    "min_vm_pu": _num_prop("New bus: min V p.u."),
+    "max_vm_pu": _num_prop("New bus: max V p.u."),
+    "element_type": _str_prop(
+        "set_in_service/set_parameter/move_element/scale: element type.",
+        enum=["ext_grid", "bus", "line", "trafo", "trafo3w", "load", "sgen", "gen",
+              "shunt", "storage", "impedance"],
     ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "element": _str_prop("Bus, line, or trafo name."),
-        },
+    "element": _str_prop("Target element name/label/index."),
+    "elements": _arr_str_prop("scale: multiple elements."),
+    "all": _bool_prop("scale: true = all of element_type."),
+    "from_bus": _str_prop("add_line: start bus."),
+    "to_bus": _str_prop("add_line/move_element: destination bus."),
+    "hv_bus": _str_prop("add_trafo: one existing bus."),
+    "lv_bus": _str_prop("add_trafo: other existing bus."),
+    "end": _str_prop("move_element (line): end to move.", enum=["from", "to"]),
+    "proposal": _str_prop("include_proposal: source proposal id."),
+    "in_service": _bool_prop("set_in_service: true/false."),
+    "switch": _str_prop("set_switch: switch name/index/mRID."),
+    "closed": _bool_prop("set_switch: true=close, false=open."),
+    "field": _str_prop("set_parameter: column (e.g. vm_pu, tap_pos, max_i_ka)."),
+    "value": _num_prop("set_parameter: numeric value."),
+    "enabled": _bool_prop("set_parameter: boolean value."),
+}
+
+
+# ---------------------------------------------------------------------------
+# All 37 tool declarations (ordered canonically)
+# ---------------------------------------------------------------------------
+
+_DECLARATIONS: list[ToolDeclaration] = [
+    _declare(
+        "locate_network_element",
+        "Look up one bus, line, or transformer by name: type, connections, and element_index. "
+        "Call BEFORE tools taking element_type/element_index (never guess indices). Topology only.",
+        props={"element": _str_prop("Bus, line, or trafo name.")},
         required=["element"],
     ),
-)
-
-_get_current_timestamp = genai.types.FunctionDeclaration(
-    name="get_current_timestamp",
-    description="Get the current simulation timestamp. Call before time-dependent analyses.",
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-        },
+    _declare(
+        "get_current_timestamp",
+        "Get the current simulation timestamp. Call before time-dependent analyses.",
     ),
-)
-
-_advance_timestamp = genai.types.FunctionDeclaration(
-    name="advance_timestamp",
-    description="Advance simulation clock by N 15-min ticks or jump to target_timestamp.",
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "steps": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="15-min ticks to advance (default 1; ignored if target_timestamp set).",
-            ),
-            "target_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="ISO timestamp or prefix to jump to (e.g. '2022-03-15 08').",
-            ),
-        },
+    _declare(
+        "advance_timestamp",
+        "Advance simulation clock by N 15-min ticks or jump to target_timestamp.",
+        model=_bs.AdvanceTimeRequest,
+        descs={"target_timestamp": "ISO timestamp or prefix to jump to (e.g. '2022-03-15 08')."},
+        overrides={"steps": _int_prop("15-min ticks to advance (default 1; ignored if target_timestamp set).")},
     ),
-)
-
-_run_rsa = genai.types.FunctionDeclaration(
-    name="run_rsa",
-    description="Run N-0 Real-time Security Assessment (AC power flow): voltages, branch loadings, and violations.",
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
-            "option": genai.types.Schema(type=genai.types.Type.STRING, description=_OPTION_DESC),
-        },
+    _declare(
+        "get_current_conditions",
+        "Fast power-flow snapshot: per-unit Pg/Pg_max/Qg, per-load P/Q, external-grid import, "
+        "and network totals (generation, load, losses).",
     ),
-)
-
-_simulate_contingency = genai.types.FunctionDeclaration(
-    name="simulate_contingency",
-    description=(
-        "Simulate a single N-1 contingency (one line or trafo outage). Returns security status, violations, "
-        "unsupplied_buses, and (if CIM temporary limits exist) temporary_limit / time_to_act_s."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "element_type": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description=_ELEMENT_TYPE_DESC,
-            ),
-            "element_index": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="0-based index from locate_network_element (never guess).",
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
-            "option": genai.types.Schema(type=genai.types.Type.STRING, description=_OPTION_DESC),
-        },
-        required=["element_type", "element_index"],
-    ),
-)
-
-_simulate_all_contingencies = genai.types.FunctionDeclaration(
-    name="simulate_all_contingencies",
-    description=(
-        "Full N-1 security sweep across all lines/trafos (or one CIM `scope`). "
-        "With `option`, screens that corrective dispatch (N-1-1 if it had an outage). "
-        "Reports temporary_limit / time_to_act_s when CIM defines temporary limits."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "scope": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="CIM scope: voltage level ('20 kV'), feeder, or substation name (default: all).",
-            ),
-            "option": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description=_OPTION_DESC,
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
-        },
-    ),
-)
-
-_optimize_contingency = genai.types.FunctionDeclaration(
-    name="optimize_contingency",
-    description=(
-        "Compute corrective AC OPF dispatch after one N-1 outage. "
-        "Supports options, hold_units, near_optimal(_pct), branch_limits as in optimize_flexibility."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "element_type": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description=_ELEMENT_TYPE_DESC,
-            ),
-            "element_index": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="0-based outage index from locate_network_element.",
-            ),
-            "options": genai.types.Schema(
-                type=genai.types.Type.BOOLEAN,
-                description="Return multiple corrective options.",
-            ),
-            "hold_units": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(type=genai.types.Type.STRING),
-                description="In-service units kept at schedule.",
-            ),
-            "near_optimal": genai.types.Schema(
-                type=genai.types.Type.BOOLEAN,
-                description="Return near-optimal alternatives.",
-            ),
-            "near_optimal_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Max % above cheapest (default 10).",
-            ),
-            "branch_limits": genai.types.Schema(
-                type=genai.types.Type.OBJECT,
-                description=_BRANCH_LIMITS_DESC,
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_OPF_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_OPF_VM_LOWER_DESC,
-            ),
-            "opf_lambda_p": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_OPF_LAMBDA_P_DESC,
-            ),
-            "opf_lambda_q": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_OPF_LAMBDA_Q_DESC,
-            ),
-            "pg_max_overrides": genai.types.Schema(
-                type=genai.types.Type.OBJECT,
-                description=_PG_MAX_OVERRIDES_DESC,
-            ),
-            "pg_min_overrides": genai.types.Schema(
-                type=genai.types.Type.OBJECT,
-                description=_PG_MIN_OVERRIDES_DESC,
-            ),
-            "fixed_setpoints": genai.types.Schema(
-                type=genai.types.Type.OBJECT,
-                description=_FIXED_SETPOINTS_DESC,
-            ),
-            "opf_min_power_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MIN_PF_DESC,
-            ),
-            "opf_current_safety_margin": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_CURRENT_SAFETY_MARGIN_DESC,
-            ),
-        },
-        required=["element_type", "element_index"],
-    ),
-)
-
-_optimize_flexibility = genai.types.FunctionDeclaration(
-    name="optimize_flexibility",
-    description=(
-        "Solve N-0 AC OPF (SMFAE) to clear violations via generator redispatch. "
-        "options=true returns multiple power-flow-checked options (named strategies or near_optimal alternatives); "
-        "`n1` computes N-1 security-constrained options."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "options": genai.types.Schema(
-                type=genai.types.Type.BOOLEAN,
-                description="Return multiple corrective options instead of single dispatch.",
-            ),
-            "hold_units": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(type=genai.types.Type.STRING),
-                description="In-service units kept at schedule (no instruction).",
-            ),
-            "near_optimal": genai.types.Schema(
-                type=genai.types.Type.BOOLEAN,
-                description="With options=true: cheapest + diverse near-optimal alternatives.",
-            ),
-            "near_optimal_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Max % above cheapest (default 10).",
-            ),
-            "branch_limits": genai.types.Schema(
-                type=genai.types.Type.OBJECT,
-                description=_BRANCH_LIMITS_DESC,
-            ),
-            "n1": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                enum=["preventive", "corrective", "both"],
-                description="N-1 secure options: preventive, corrective (returns plan), or both.",
-            ),
-            "n1_outages": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(type=genai.types.Type.STRING),
-                description="Outage names/tags to secure (default: critical outages).",
-            ),
-            "n1_emergency_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Post-outage loading limit, % (default: network limit).",
-            ),
-            "n1_reach_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Corrective post-outage MW reach, % of capacity (default 20).",
-            ),
-            "n1_load_reduction": genai.types.Schema(
-                type=genai.types.Type.BOOLEAN,
-                description="Corrective: allow post-outage load reduction (default true).",
-            ),
-            "near_optimal_methods": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(type=genai.types.Type.STRING,
-                                         enum=["hsj", "unit_ranges", "objectives", "random"]),
-                description="Alternative search methods (default all).",
-            ),
-            "near_optimal_count": genai.types.Schema(
-                type=genai.types.Type.INTEGER, description="Alternatives shown, 1–5 (default 5).",
-            ),
-            "from_option": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Start from corrective option ref instead of schedule.",
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "disabled_generators": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(type=genai.types.Type.STRING),
-                description=_DISABLED_GEN_DESC,
-            ),
-            "slack_max_mw": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_SLACK_MAX_MW_DESC,
-            ),
-            "slack_q_max_mvar": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_SLACK_Q_MAX_MVAR_DESC,
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_OPF_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_OPF_VM_LOWER_DESC,
-            ),
-            "opf_lambda_p": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_OPF_LAMBDA_P_DESC,
-            ),
-            "opf_lambda_q": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_OPF_LAMBDA_Q_DESC,
-            ),
-            "pg_max_overrides": genai.types.Schema(
-                type=genai.types.Type.OBJECT,
-                description=_PG_MAX_OVERRIDES_DESC,
-            ),
-            "pg_min_overrides": genai.types.Schema(
-                type=genai.types.Type.OBJECT,
-                description=_PG_MIN_OVERRIDES_DESC,
-            ),
-            "fixed_setpoints": genai.types.Schema(
-                type=genai.types.Type.OBJECT,
-                description=_FIXED_SETPOINTS_DESC,
-            ),
-            "opf_min_power_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MIN_PF_DESC,
-            ),
-            "opf_current_safety_margin": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_CURRENT_SAFETY_MARGIN_DESC,
-            ),
-        },
-    ),
-)
-
-_KPI_OPTION_DESC = "Corrective option ref (e.g. 'S3:cheapest') to compare (default: cheapest)."
-_KPI_N1_DESC = "Also compute N-1 security cost above cheapest (SCOPF; slower)."
-
-
-def _kpi_conditions() -> dict:
-    """The arguments both KPI tools take: what to compare, and the options' conditions."""
-    return {
-        "option": genai.types.Schema(type=genai.types.Type.STRING, description=_KPI_OPTION_DESC),
-        "n1": genai.types.Schema(type=genai.types.Type.STRING, enum=["preventive", "corrective", "both"],
-                                 description=_KPI_N1_DESC),
-        "hold_units": genai.types.Schema(type=genai.types.Type.ARRAY,
-                                         items=genai.types.Schema(type=genai.types.Type.STRING),
-                                         description="In-service units kept at schedule."),
-        "branch_limits": genai.types.Schema(type=genai.types.Type.OBJECT, description=_BRANCH_LIMITS_DESC),
-        "load_scaling_factor": genai.types.Schema(type=genai.types.Type.NUMBER, description=_LOAD_SCALING_DESC),
-        "slack_max_mw": genai.types.Schema(type=genai.types.Type.NUMBER, description=_SLACK_MAX_MW_DESC),
-        "slack_q_max_mvar": genai.types.Schema(type=genai.types.Type.NUMBER, description=_SLACK_Q_MAX_MVAR_DESC),
-        "vm_upper_pu": genai.types.Schema(type=genai.types.Type.NUMBER, description=_OPF_VM_UPPER_DESC),
-        "vm_lower_pu": genai.types.Schema(type=genai.types.Type.NUMBER, description=_OPF_VM_LOWER_DESC),
-        "pg_max_overrides": genai.types.Schema(type=genai.types.Type.OBJECT, description=_PG_MAX_OVERRIDES_DESC),
-        "pg_min_overrides": genai.types.Schema(type=genai.types.Type.OBJECT, description=_PG_MIN_OVERRIDES_DESC),
-        "fixed_setpoints": genai.types.Schema(type=genai.types.Type.OBJECT, description=_FIXED_SETPOINTS_DESC),
-        "opf_current_safety_margin": genai.types.Schema(type=genai.types.Type.NUMBER,
-                                                        description=_CURRENT_SAFETY_MARGIN_DESC),
-    }
-
-
-_evaluate_kpis = genai.types.FunctionDeclaration(
-    name="evaluate_kpis",
-    description=(
-        "Compute KPI-1/2/3, N-0/N-1 margins, deliverable/required flexibility, and action cost "
-        "comparing schedule vs cheapest corrective action (or `option`) at one moment."
-    ),
-    parameters=genai.types.Schema(type=genai.types.Type.OBJECT, properties=_kpi_conditions()),
-)
-
-_kpis_over_time = genai.types.FunctionDeclaration(
-    name="kpis_over_time",
-    description="Evaluate KPIs across a time window (measurements or forecasts); runs moments in parallel.",
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "start": genai.types.Schema(type=genai.types.Type.STRING,
-                                        description="First moment (default: clock or forecast start)."),
-            "end": genai.types.Schema(type=genai.types.Type.STRING, description="Last moment."),
-            "hours": genai.types.Schema(type=genai.types.Type.NUMBER,
-                                        description="Window hours without end (default 6, max 48)."),
-            "moments": genai.types.Schema(type=genai.types.Type.INTEGER,
-                                          description="Evenly spaced moments, 2–12 (default 6; endpoints kept)."),
-            **{k: v for k, v in _kpi_conditions().items()
-               if k in ("option", "n1", "hold_units", "branch_limits", "load_scaling_factor", "slack_max_mw",
-                        "vm_upper_pu", "vm_lower_pu")},
-        },
-    ),
-)
-
-_get_element_timeseries = genai.types.FunctionDeclaration(
-    name="get_element_timeseries",
-    description=(
+    _declare(
+        "get_element_timeseries",
         "Scan a time range for one bus (vm_pu), line (loading %), or trafo (loading %) plus active flow. "
-        "Does not advance the clock."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "element_type": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'bus', 'line', or 'trafo'.",
-            ),
-            "element_name": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description=f"Element name or partial match. {_NAMES_FROM_PROMPT}",
-            ),
-            "start_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Window start ISO prefix (default: current clock).",
-            ),
-            "end_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Window end ISO prefix, inclusive (default: dataset end).",
-            ),
-            "n_steps": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Max 15-min ticks (96=1d, 672=1w).",
-            ),
-            "step_size": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Sample every Nth tick (1=15m, 4=1h, 96=1d).",
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
+        "Does not advance the clock.",
+        model=_bs.ElementTimeseriesRequest,
+        descs={
+            "element_type": "'bus', 'line', or 'trafo'.",
+            "element_name": f"Element name or partial match. {_NAMES_FROM_PROMPT}",
+            "start_timestamp": "Window start ISO prefix (default: current clock).",
+            "end_timestamp": "Window end ISO prefix, inclusive (default: dataset end).",
+            "n_steps": "Max 15-min ticks (96=1d, 672=1w).",
+            "step_size": "Sample every Nth tick (1=15m, 4=1h, 96=1d).",
+            **_GRID_DESCS,
         },
         required=["element_type", "element_name"],
     ),
-)
-
-_get_current_conditions = genai.types.FunctionDeclaration(
-    name="get_current_conditions",
-    description=(
-        "Fast power-flow snapshot: per-unit Pg/Pg_max/Qg, per-load P/Q, external-grid import, "
-        "and network totals (generation, load, losses)."
+    _declare(
+        "run_rsa",
+        "Run N-0 Real-time Security Assessment (AC power flow): voltages, branch loadings, and violations.",
+        model=_bs.GridRequest,
+        descs={**_GRID_DESCS, "option": _OPTION_DESC},
     ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={},
+    _declare(
+        "simulate_contingency",
+        "Simulate a single N-1 contingency (one line or trafo outage). Returns security status, violations, "
+        "unsupplied_buses, and (if CIM temporary limits exist) temporary_limit / time_to_act_s.",
+        model=_bs.ContingencyRequest,
+        descs={
+            "element_type": _ELEMENT_TYPE_DESC,
+            "element_index": "0-based index from locate_network_element (never guess).",
+            **_GRID_DESCS,
+            "option": _OPTION_DESC,
+        },
+        required=["element_type", "element_index"],
     ),
-)
-
-_compare_results = genai.types.FunctionDeclaration(
-    name="compare_results",
-    description=(
-        "Client-side diff of the last two comparable results (two OPFs, or run_rsa then optimize_flexibility): "
-        "ΔPg, ΔQg, ΔVm, ΔKPI. Supply only label_a and label_b."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "label_a": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Baseline label (default 'Baseline').",
-            ),
-            "label_b": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Scenario label (default 'Scenario').",
-            ),
+    _declare(
+        "simulate_all_contingencies",
+        "Full N-1 security sweep across all lines/trafos (or one CIM `scope`). With `option`, screens that "
+        "corrective dispatch (N-1-1 if it had an outage). Reports temporary_limit / time_to_act_s when CIM "
+        "defines temporary limits.",
+        model=_bs.ContingencySweepRequest,
+        descs={
+            **_GRID_DESCS,
+            "option": _OPTION_DESC,
+            "scope": "CIM scope: voltage level ('20 kV'), feeder, or substation name (default: all).",
         },
     ),
-)
-
-_scan_rsa_over_time = genai.types.FunctionDeclaration(
-    name="scan_rsa_over_time",
-    description="Advance clock n_steps × 15 min, running RSA at each tick (voltage envelope, max loadings, violations).",
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "n_steps": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="15-min steps (default 4; 96=1d, 672=1w).",
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            # Declared so a limit the operator set reaches the scan too — the
-            # wrapper always accepted them, but without a schema entry the
-            # model could not send them and the turn could not inherit them.
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
+    _declare(
+        "optimize_contingency",
+        "Compute corrective AC OPF dispatch after one N-1 outage. Supports options, hold_units, "
+        "near_optimal(_pct), branch_limits as in optimize_flexibility.",
+        model=_bs.ContingencyOptimizeRequest,
+        descs={
+            "element_type": _ELEMENT_TYPE_DESC,
+            "element_index": "0-based outage index from locate_network_element.",
+            **_OPF_COMMON_DESCS,
+            "hold_units": "In-service units kept at schedule.",
+            "options": "Return multiple corrective options.",
+            "near_optimal": "Return near-optimal alternatives.",
+            "near_optimal_pct": "Max % above cheapest (default 10).",
+        },
+        overrides=_OPF_V_OVERRIDES,
+        required=["element_type", "element_index"],
+    ),
+    _declare(
+        "optimize_flexibility",
+        "Solve N-0 AC OPF (SMFAE) to clear violations via generator redispatch. options=true returns multiple "
+        "power-flow-checked options (named strategies or near_optimal alternatives); `n1` computes N-1 "
+        "security-constrained options.",
+        model=_bs.FlexibilityRequest,
+        descs={
+            **_OPF_COMMON_DESCS,
+            "disabled_generators": _DISABLED_GEN_DESC,
+            "slack_max_mw": _SLACK_MAX_MW_DESC,
+            "slack_q_max_mvar": _SLACK_Q_MAX_MVAR_DESC,
+            "hold_units": "In-service units kept at schedule (no instruction).",
+            "options": "Return multiple corrective options instead of single dispatch.",
+            "from_option": "Start from corrective option ref instead of schedule.",
+            "near_optimal": "With options=true: cheapest + diverse near-optimal alternatives.",
+            "near_optimal_pct": "Max % above cheapest (default 10).",
+            "near_optimal_methods": "Alternative search methods (default all).",
+            "near_optimal_count": "Alternatives shown, 1–5 (default 5).",
+            "n1": "N-1 secure options: preventive, corrective (returns plan), or both.",
+            "n1_outages": "Outage names/tags to secure (default: critical outages).",
+            "n1_emergency_loading_pct": "Post-outage loading limit, % (default: network limit).",
+            "n1_reach_pct": "Corrective post-outage MW reach, % of capacity (default 20).",
+            "n1_load_reduction": "Corrective: allow post-outage load reduction (default true).",
+        },
+        overrides=_OPF_V_OVERRIDES,
+    ),
+    _declare(
+        "evaluate_kpis",
+        "Compute KPI-1/2/3, N-0/N-1 margins, deliverable/required flexibility, and action cost comparing "
+        "schedule vs cheapest corrective action (or `option`) at one moment.",
+        model=_bs.KPIRequest,
+        descs={
+            "load_scaling_factor": _LOAD_SCALING_DESC,
+            "slack_max_mw": _SLACK_MAX_MW_DESC,
+            "slack_q_max_mvar": _SLACK_Q_MAX_MVAR_DESC,
+            "pg_max_overrides": _PG_MAX_OVERRIDES_DESC,
+            "pg_min_overrides": _PG_MIN_OVERRIDES_DESC,
+            "fixed_setpoints": _FIXED_SETPOINTS_DESC,
+            "opf_current_safety_margin": _CURRENT_SAFETY_MARGIN_DESC,
+            "hold_units": "In-service units kept at schedule.",
+            "branch_limits": _BRANCH_LIMITS_DESC,
+            "option": "Corrective option ref (e.g. 'S3:cheapest') to compare (default: cheapest).",
+            "n1": "Also compute N-1 security cost above cheapest (SCOPF; slower).",
+        },
+        overrides=_OPF_V_OVERRIDES,
+    ),
+    _declare(
+        "kpis_over_time",
+        "Evaluate KPIs across a time window (measurements or forecasts); runs moments in parallel.",
+        model=_bs.KPIOverTimeRequest,
+        descs={
+            "start": "First moment (default: clock or forecast start).",
+            "end": "Last moment.",
+            "hours": "Window hours without end (default 6, max 48).",
+            "moments": "Evenly spaced moments, 2–12 (default 6; endpoints kept).",
+            "load_scaling_factor": _LOAD_SCALING_DESC,
+            "slack_max_mw": _SLACK_MAX_MW_DESC,
+            "hold_units": "In-service units kept at schedule.",
+            "branch_limits": _BRANCH_LIMITS_DESC,
+            "option": "Corrective option ref (e.g. 'S3:cheapest') to compare (default: cheapest).",
+            "n1": "Also compute N-1 security cost above cheapest (SCOPF; slower).",
+        },
+        overrides=_OPF_V_OVERRIDES,
+    ),
+    _declare(
+        "scan_rsa_over_time",
+        "Advance clock n_steps × 15 min, running RSA at each tick (voltage envelope, max loadings, violations).",
+        props={
+            "n_steps": _int_prop("15-min steps (default 4; 96=1d, 672=1w)."),
+            "load_scaling_factor": _num_prop(_LOAD_SCALING_DESC),
+            "vm_upper_pu": _num_prop(_VM_UPPER_DESC),
+            "vm_lower_pu": _num_prop(_VM_LOWER_DESC),
+            "max_line_loading_pct": _num_prop(_MAX_LINE_LOADING_DESC),
+            "max_trafo_loading_pct": _num_prop(_MAX_TRAFO_LOADING_DESC),
         },
     ),
-)
-
-_scan_scenarios = genai.types.FunctionDeclaration(
-    name="scan_scenarios",
-    description=(
-        "Parallel RSA over a time window for multiple renewable scaling factors (e.g. [0.7, 1.0, 1.3]). "
-        "Does not advance the clock."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "sgen_scales": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(type=genai.types.Type.NUMBER),
-                description="Renewable output multipliers including 1.0 baseline (2–4 values, e.g. [0.7, 1.0, 1.3]).",
-            ),
-            "start_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Window start ISO prefix (default: current clock).",
-            ),
-            "end_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Window end ISO prefix, inclusive.",
-            ),
-            "n_steps": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Max ticks per scenario (96=1d, 672=1w).",
-            ),
-            "step_size": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Sample every Nth tick (1=15m, 4=1h, 96=1d).",
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
-        },
-    ),
-)
-
-_find_worst_case_timestamp = genai.types.FunctionDeclaration(
-    name="find_worst_case_timestamp",
-    description=(
+    _declare(
+        "find_worst_case_timestamp",
         "Scan forward without advancing the clock to find the worst timestamp for a stress metric "
-        "(returns worst_per_metric for all five). For proposals over a window, use compare_networks study='scan'."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "metric": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'violations' (default), 'slack_import', 'max_voltage', 'min_voltage', or 'max_loading'.",
-            ),
-            "n_steps": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Ticks to scan from current position (omit for all remaining; 96=1d).",
-            ),
-            "step_size": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Sample every Nth tick (default 1; 3–6 for fast preview).",
-            ),
-            "data_source": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'measurements'|'forecasts'. Omitted: kept from earlier in this question.",
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
+        "(returns worst_per_metric for all five). For proposals over a window, use compare_networks study='scan'.",
+        model=_bs.WorstCaseRequest,
+        descs={
+            "metric": "'violations' (default), 'slack_import', 'max_voltage', 'min_voltage', or 'max_loading'.",
+            "n_steps": "Ticks to scan from current position (omit for all remaining; 96=1d).",
+            "step_size": "Sample every Nth tick (default 1; 3–6 for fast preview).",
+            **_LIMIT_DESCS,
         },
     ),
-)
-
-# ---------------------------------------------------------------------------
-# Exports
-# ---------------------------------------------------------------------------
-
-_run_probabilistic_rsa = genai.types.FunctionDeclaration(
-    name="run_probabilistic_rsa",
-    description=(
+    _declare(
+        "scan_scenarios",
+        "Parallel RSA over a time window for multiple renewable scaling factors (e.g. [0.7, 1.0, 1.3]). "
+        "Does not advance the clock.",
+        model=_bs.ScanScenariosRequest,
+        descs={
+            "sgen_scales": "Renewable output multipliers including 1.0 baseline (2–4 values, e.g. [0.7, 1.0, 1.3]).",
+            "start_timestamp": "Window start ISO prefix (default: current clock).",
+            "end_timestamp": "Window end ISO prefix, inclusive.",
+            "n_steps": "Max ticks per scenario (96=1d, 672=1w).",
+            "step_size": "Sample every Nth tick (1=15m, 4=1h, 96=1d).",
+            **_GRID_DESCS,
+        },
+    ),
+    _declare(
+        "compare_results",
+        "Client-side diff of the last two comparable results (two OPFs, or run_rsa then optimize_flexibility): "
+        "ΔPg, ΔQg, ΔVm, ΔKPI. Supply only label_a and label_b.",
+        props={
+            "label_a": _str_prop("Baseline label (default 'Baseline')."),
+            "label_b": _str_prop("Scenario label (default 'Scenario')."),
+        },
+    ),
+    _declare(
+        "run_probabilistic_rsa",
         "Monte Carlo LHS probabilistic RSA at one moment: violation probabilities and P5/P50/P95 envelopes "
-        "under renewable availability and multiplicative load uncertainty. Does not advance the clock."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "n_samples": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="LHS samples (default 200, max 1000).",
-            ),
-            "sgen_sigma": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Relative std dev for renewable availability (default 0.0; set only if requested).",
-            ),
-            "load_sigma": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Relative std dev for load multiplier (default 0.05).",
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
+        "under renewable availability and multiplicative load uncertainty. Does not advance the clock.",
+        model=_bs.ProbabilisticRSARequest,
+        descs={
+            "n_samples": "LHS samples (default 200, max 1000).",
+            "sgen_sigma": "Relative std dev for renewable availability (default 0.0; set only if requested).",
+            "load_sigma": "Relative std dev for load multiplier (default 0.05).",
+            **_LIMIT_DESCS,
         },
     ),
-)
-
-_optimize_robust_flexibility = genai.types.FunctionDeclaration(
-    name="optimize_robust_flexibility",
-    description=(
-        "Robust AC OPF under uncertainty: iterative back-off tightening ('heuristic', default) or "
-        "scenario chance-constrained ('scenario'), validated by independent Monte Carlo."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "opf_min_power_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MIN_PF_DESC,
-            ),
-            "risk_target": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Target violation probability (default 0.05 = 95% confidence).",
-            ),
-            "robust_method": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'heuristic' (default) or 'scenario'.",
-            ),
-            "sgen_sigma": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Renewable availability std dev (default 0.0; set only if requested).",
-            ),
-            "load_sigma": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Load multiplier std dev (default 0.05).",
-            ),
-            "confidence": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Deprecated alias for 1 - risk_target.",
-            ),
-            "n_samples": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Pre-OPF Monte Carlo samples (default 200).",
-            ),
-            "validation_samples": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Post-OPF validation samples (default: n_samples).",
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "slack_max_mw": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_SLACK_MAX_MW_DESC,
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "target_p_any": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Heuristic stop target override.",
-            ),
-            "max_iter": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Max tighten-and-solve iterations (default 3).",
-            ),
-            "min_improvement": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Min p_any improvement to continue (default 0.005).",
-            ),
-            "alpha": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Deprecated alias for risk_target (scenario).",
-            ),
-            "beta": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Scenario K confidence parameter (default 1e-3).",
-            ),
-            "n_scenarios": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Explicit scenario count K.",
-            ),
-            "scenario_k_cap": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Max K cap (default 120).",
-            ),
-            "allowed_violation_fraction": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Scenario discard budget fraction (default 0.0).",
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
+    _declare(
+        "optimize_robust_flexibility",
+        "Robust AC OPF under uncertainty: iterative back-off tightening ('heuristic', default) or scenario "
+        "chance-constrained ('scenario'), validated by independent Monte Carlo.",
+        model=_bs.RobustFlexibilityRequest,
+        descs={
+            "robust_method": "'heuristic' (default) or 'scenario'.",
+            "sgen_sigma": "Renewable availability std dev (default 0.0; set only if requested).",
+            "load_sigma": "Load multiplier std dev (default 0.05).",
+            "n_samples": "Pre-OPF Monte Carlo samples (default 200).",
+            "risk_target": "Target violation probability (default 0.05 = 95% confidence).",
+            "confidence": "Deprecated alias for 1 - risk_target.",
+            **_GRID_DESCS,
+            "slack_max_mw": _SLACK_MAX_MW_DESC,
+            "opf_min_power_factor": _MIN_PF_DESC,
+            "target_p_any": "Heuristic stop target override.",
+            "max_iter": "Max tighten-and-solve iterations (default 3).",
+            "min_improvement": "Min p_any improvement to continue (default 0.005).",
+            "validation_samples": "Post-OPF validation samples (default: n_samples).",
+            "alpha": "Deprecated alias for risk_target (scenario).",
+            "beta": "Scenario K confidence parameter (default 1e-3).",
+            "n_scenarios": "Explicit scenario count K.",
+            "scenario_k_cap": "Max K cap (default 120).",
+            "allowed_violation_fraction": "Scenario discard budget fraction (default 0.0).",
         },
     ),
-)
-
-
-_compute_flexibility_envelope = genai.types.FunctionDeclaration(
-    name="compute_flexibility_envelope",
-    description=(
+    _declare(
+        "compute_flexibility_envelope",
         "Sweep one generator across a (P, Q) grid (all others held) to map its secure operating region "
-        "and safe Q range."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "gen_name": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description=f"Generator/substation name. {_NAMES_FROM_PROMPT}",
-            ),
-            "p_min_mw": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Min P, MW (default 0.0).",
-            ),
-            "p_max_mw": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Max P, MW (default Pg_max).",
-            ),
-            "q_min_mvar": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Min Q, Mvar (default PF 0.9 absorbing).",
-            ),
-            "q_max_mvar": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Max Q, Mvar (default PF 0.9 injecting).",
-            ),
-            "resolution": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Grid size N×N (default 20, max 25).",
-            ),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_UPPER_DESC,
-            ),
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_VM_LOWER_DESC,
-            ),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_LINE_LOADING_DESC,
-            ),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_MAX_TRAFO_LOADING_DESC,
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "reference_state": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'scada' (default), 'post_opf', or 'custom'.",
-            ),
-            "dispatch_overrides": genai.types.Schema(
-                type=genai.types.Type.OBJECT,
-                description="For 'custom': {name: p_mw} or {name: {p_mw, q_mvar}}.",
-            ),
+        "and safe Q range.",
+        model=_bs.FlexibilityEnvelopeRequest,
+        descs={
+            "gen_name": f"Generator/substation name. {_NAMES_FROM_PROMPT}",
+            "p_min_mw": "Min P, MW (default 0.0).",
+            "p_max_mw": "Max P, MW (default Pg_max).",
+            "q_min_mvar": "Min Q, Mvar (default PF 0.9 absorbing).",
+            "q_max_mvar": "Max Q, Mvar (default PF 0.9 injecting).",
+            "resolution": "Grid size N×N (default 20, max 25).",
+            **_GRID_DESCS,
+            "reference_state": "'scada' (default), 'post_opf', or 'custom'.",
+            "dispatch_overrides": "For 'custom': {name: p_mw} or {name: {p_mw, q_mvar}}.",
         },
         required=["gen_name"],
     ),
-)
-
-
-_compute_hosting_capacity = genai.types.FunctionDeclaration(
-    name="compute_hosting_capacity",
-    description=(
+    _declare(
+        "compute_hosting_capacity",
         "Compute deterministic or probabilistic hosting capacity (MW) at a bus (or 'all' deterministic) "
-        "across reactive strategies (unity, fixed_pf, reactive_proxy) and binding constraints."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "bus": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Bus index/label, or 'all' (deterministic only).",
-            ),
-            "q_mode": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'all' (default), 'unity', 'fixed_pf', or 'reactive_proxy' (PF=0.9 envelope).",
-            ),
-            "power_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="fixed_pf power factor (default 0.95).",
-            ),
-            "pf_sign": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="fixed_pf sign: 'absorbing' (default) or 'injecting'.",
-            ),
-            "mode": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'deterministic' (default) or 'probabilistic'.",
-            ),
-            "risk_threshold": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Probabilistic max violation prob (default 0.05).",
-            ),
-            "n_samples": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Probabilistic samples (default 200, max 1000).",
-            ),
-            "added_gen_sigma": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Probabilistic added-gen sigma (default 0.10).",
-            ),
-            "load_sigma": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Probabilistic load sigma (default 0.0).",
-            ),
-            "uncertainty_scope": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'added_generation_only' (default) or 'added_generation_plus_load'.",
-            ),
-            "timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="ISO prefix. Omitted: kept from earlier in this question.",
-            ),
-            "p_max_search_mw": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Upper search bound MW (0/omit = auto).",
-            ),
-            "tolerance_mw": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Bisection tolerance MW (default 0.1).",
-            ),
-            "vm_upper_pu": genai.types.Schema(type=genai.types.Type.NUMBER, description=_VM_UPPER_DESC),
-            "vm_lower_pu": genai.types.Schema(type=genai.types.Type.NUMBER, description=_VM_LOWER_DESC),
-            "max_line_loading_pct": genai.types.Schema(type=genai.types.Type.NUMBER, description=_MAX_LINE_LOADING_DESC),
-            "max_trafo_loading_pct": genai.types.Schema(type=genai.types.Type.NUMBER, description=_MAX_TRAFO_LOADING_DESC),
+        "across reactive strategies (unity, fixed_pf, reactive_proxy) and binding constraints.",
+        model=_bs.HostingCapacityRequest,
+        descs={
+            "bus": "Bus index/label, or 'all' (deterministic only).",
+            "q_mode": "'all' (default), 'unity', 'fixed_pf', or 'reactive_proxy' (PF=0.9 envelope).",
+            "power_factor": "fixed_pf power factor (default 0.95).",
+            "pf_sign": "fixed_pf sign: 'absorbing' (default) or 'injecting'.",
+            "mode": "'deterministic' (default) or 'probabilistic'.",
+            "risk_threshold": "Probabilistic max violation prob (default 0.05).",
+            "n_samples": "Probabilistic samples (default 200, max 1000).",
+            "added_gen_sigma": "Probabilistic added-gen sigma (default 0.10).",
+            "load_sigma": "Probabilistic load sigma (default 0.0).",
+            "uncertainty_scope": "'added_generation_only' (default) or 'added_generation_plus_load'.",
+            "p_max_search_mw": "Upper search bound MW (0/omit = auto).",
+            "tolerance_mw": "Bisection tolerance MW (default 0.1).",
+            **_LIMIT_DESCS,
         },
         required=["bus"],
     ),
-)
-
-
-_compute_historical_risk = genai.types.FunctionDeclaration(
-    name="compute_historical_risk",
-    description=(
+    _declare(
+        "compute_historical_risk",
         "Empirical violation and near-miss frequencies, worst episodes, and optional conditional risk bins "
-        "(hour/load/slack_import) over a time window."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "target": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'all', 'bus:<name>', 'line:<name>', or 'trafo:<name>'.",
-            ),
-            "window_start": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Start timestamp/prefix (date-only expands to 00:00:00).",
-            ),
-            "window_end": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="End timestamp/prefix.",
-            ),
-            "condition": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Risk bin variable: 'hour', 'load', or 'slack_import'.",
-            ),
-            "n_bins": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Bins for continuous conditions (default 4).",
-            ),
-            "near_miss_band": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Bus near-miss band p.u. (default 0.005).",
-            ),
-            "worst_n": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Worst episodes returned (default 5).",
-            ),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description=_LOAD_SCALING_DESC,
-            ),
-            "vm_upper_pu": genai.types.Schema(type=genai.types.Type.NUMBER, description=_VM_UPPER_DESC),
-            "vm_lower_pu": genai.types.Schema(type=genai.types.Type.NUMBER, description=_VM_LOWER_DESC),
-            "max_line_loading_pct": genai.types.Schema(type=genai.types.Type.NUMBER, description=_MAX_LINE_LOADING_DESC),
-            "max_trafo_loading_pct": genai.types.Schema(type=genai.types.Type.NUMBER, description=_MAX_TRAFO_LOADING_DESC),
-            "parallel": genai.types.Schema(
-                type=genai.types.Type.BOOLEAN,
-                description="Parallel snapshot evaluation (default false).",
-            ),
-            "max_workers": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Worker cap when parallel=true.",
-            ),
+        "(hour/load/slack_import) over a time window.",
+        model=_bs.HistoricalRiskRequest,
+        descs={
+            "target": "'all', 'bus:<name>', 'line:<name>', or 'trafo:<name>'.",
+            "window_start": "Start timestamp/prefix (date-only expands to 00:00:00).",
+            "window_end": "End timestamp/prefix.",
+            "condition": "Risk bin variable: 'hour', 'load', or 'slack_import'.",
+            "n_bins": "Bins for continuous conditions (default 4).",
+            "near_miss_band": "Bus near-miss band p.u. (default 0.005).",
+            "worst_n": "Worst episodes returned (default 5).",
+            **_GRID_DESCS,
+            "parallel": "Parallel snapshot evaluation (default false).",
+            "max_workers": "Worker cap when parallel=true.",
         },
     ),
-)
-_compute_violation_attribution = genai.types.FunctionDeclaration(
-    name="compute_violation_attribution",
-    description=(
+    _declare(
+        "compute_violation_attribution",
         "Rank local sensitivities (d_per_mw, d_per_mvar) and relief needed per violated element to identify "
-        "which units move it now (use `investigate` for WHY it occurred). Does not advance the clock."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "vm_lower_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER, description=_VM_LOWER_DESC),
-            "vm_upper_pu": genai.types.Schema(
-                type=genai.types.Type.NUMBER, description=_VM_UPPER_DESC),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER, description=_MAX_LINE_LOADING_DESC),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER, description=_MAX_TRAFO_LOADING_DESC),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER, description=_LOAD_SCALING_DESC),
-            "top_n_sources": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Injections tested, largest first (default 20)."),
-            "top_n_drivers": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Ranked drivers per violated element (default 5)."),
+        "which units move it now (use `investigate` for WHY it occurred). Does not advance the clock.",
+        model=_bs.AttributionRequest,
+        descs={
+            "top_n_sources": "Injections tested, largest first (default 20).",
+            "top_n_drivers": "Ranked drivers per violated element (default 5).",
+            **_GRID_DESCS,
         },
     ),
-)
-
-
-_investigate = genai.types.FunctionDeclaration(
-    name="investigate",
-    description=(
+    _declare(
+        "investigate",
         "Causal attribution via Shapley values over AC power flows: WHY an element (or 'all') is outside "
         "limits or changed relative to a reference state. Returns factor shares/verdicts, interactions, "
-        "counterfactuals, drill-down, and levers. Grid problems only."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "element": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Bus name, branch label, 'all', or omit if only one element violates."),
-            "element_type": genai.types.Schema(
-                type=genai.types.Type.STRING, description="'bus', 'line', or 'trafo' if ambiguous."),
-            "reference_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Reference moment prefix (default: nearest earlier moment within limits)."),
-            "reference_data_source": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Compare against other dataset ('forecasts'|'measurements'), same moment."),
-            "reference_network": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Compare against another network ('base' or proposal id), same moment."),
-            "recurring": genai.types.Schema(
-                type=genai.types.Type.BOOLEAN,
-                description="Investigate every episode in window to test if cause recurs."),
-            "check_references": genai.types.Schema(
-                type=genai.types.Type.BOOLEAN,
-                description="Check robustness across alternative references (default: on if auto-picked)."),
-            "classical": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(type=genai.types.Type.STRING, enum=["linear", "tracing"]),
-                description="Optional classical views beside exact Shapley shares: 'linear', 'tracing'."),
-            "reference_mode": genai.types.Schema(
-                type=genai.types.Type.STRING, enum=["within_limits", "comfortable", "previous_day"],
-                description="Auto-reference strategy (default 'within_limits')."),
-            "outage": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Line/trafo out in both states (N-1)."),
-            "reference_outage": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Different reference outage, or 'none' for intact network."),
-            "start_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Multi-moment window start prefix."),
-            "end_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING, description="Multi-moment window end prefix (inclusive)."),
-            "reference_start_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Compared window start (default: preceding equal-length window)."),
-            "reference_end_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING, description="Compared window end."),
-            "hypotheses": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                description="Up to 5 custom hypotheses [{name, elements}] (bus/unit/branch/tag/'external grid'/'demand'/'units').",
-                items=genai.types.Schema(
-                    type=genai.types.Type.OBJECT,
-                    properties={
-                        "name": genai.types.Schema(type=genai.types.Type.STRING,
-                                                   description="Short hypothesis label."),
-                        "elements": genai.types.Schema(type=genai.types.Type.ARRAY,
-                                                       items=genai.types.Schema(type=genai.types.Type.STRING)),
-                    },
-                    required=["name", "elements"],
-                )),
-            "vm_lower_pu": genai.types.Schema(type=genai.types.Type.NUMBER, description=_VM_LOWER_DESC),
-            "vm_upper_pu": genai.types.Schema(type=genai.types.Type.NUMBER, description=_VM_UPPER_DESC),
-            "max_line_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER, description=_MAX_LINE_LOADING_DESC),
-            "max_trafo_loading_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER, description=_MAX_TRAFO_LOADING_DESC),
-            "load_scaling_factor": genai.types.Schema(
-                type=genai.types.Type.NUMBER, description=_LOAD_SCALING_DESC),
+        "counterfactuals, drill-down, and levers. Grid problems only.",
+        model=_bs.InvestigateRequest,
+        descs={
+            "element": "Bus name, branch label, 'all', or omit if only one element violates.",
+            "element_type": "'bus', 'line', or 'trafo' if ambiguous.",
+            "reference_timestamp": "Reference moment prefix (default: nearest earlier moment within limits).",
+            "reference_data_source": "Compare against other dataset ('forecasts'|'measurements'), same moment.",
+            "reference_network": "Compare against another network ('base' or proposal id), same moment.",
+            "check_references": "Check robustness across alternative references (default: on if auto-picked).",
+            "recurring": "Investigate every episode in window to test if cause recurs.",
+            "outage": "Line/trafo out in both states (N-1).",
+            "reference_outage": "Different reference outage, or 'none' for intact network.",
+            "start_timestamp": "Multi-moment window start prefix.",
+            "end_timestamp": "Multi-moment window end prefix (inclusive).",
+            "reference_start_timestamp": "Compared window start (default: preceding equal-length window).",
+            "reference_end_timestamp": "Compared window end.",
+            **_GRID_DESCS,
+        },
+        overrides={
+            "reference_mode": _str_prop(
+                "Auto-reference strategy (default 'within_limits').",
+                enum=["within_limits", "comfortable", "previous_day"],
+            ),
+            "classical": _arr_str_prop(
+                "Optional classical views beside exact Shapley shares: 'linear', 'tracing'.",
+                enum=["linear", "tracing"],
+            ),
+            "hypotheses": _arr_obj_prop(
+                {
+                    "name": _str_prop("Short hypothesis label."),
+                    "elements": _arr_str_prop(),
+                },
+                required=["name", "elements"],
+                description="Up to 5 custom hypotheses [{name, elements}] "
+                            "(bus/unit/branch/tag/'external grid'/'demand'/'units').",
+            ),
         },
     ),
-)
-
-
-
-_test_prevention = genai.types.FunctionDeclaration(
-    name="test_prevention",
-    description=(
+    _declare(
+        "test_prevention",
         "Test whether a violation episode could have been avoided from its warning margin using candidate "
-        "unit actions (or attribution levers if omitted) via AC power flows across the episode."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "element": genai.types.Schema(type=genai.types.Type.STRING,
-                                          description="Target bus/line/trafo (omit if only one violates)."),
-            "element_type": genai.types.Schema(type=genai.types.Type.STRING, description="'bus', 'line', or 'trafo'."),
-            "actions": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
+        "unit actions (or attribution levers if omitted) via AC power flows across the episode.",
+        model=_bs.PreventionRequest,
+        descs={
+            "element": "Target bus/line/trafo (omit if only one violates).",
+            "element_type": "'bus', 'line', or 'trafo'.",
+            "warning_margin": "Warning margin (default 0.01 p.u. or 10 pp).",
+            "outage": "Line/trafo out throughout.",
+            "combine": "Also test all actions combined.",
+        },
+        overrides={
+            "actions": _arr_obj_prop(
+                {
+                    "unit": _str_prop(),
+                    "p_change_mw": _num_prop("Delta active output (MW)."),
+                    "setpoint_pu": _num_prop("New V setpoint (p.u.)."),
+                    "setpoint_change": _num_prop("Delta V setpoint (p.u.)."),
+                },
+                required=["unit"],
                 description="Up to 4 actions, each with unit and one change.",
-                items=genai.types.Schema(
-                    type=genai.types.Type.OBJECT,
-                    properties={
-                        "unit": genai.types.Schema(type=genai.types.Type.STRING),
-                        "setpoint_pu": genai.types.Schema(type=genai.types.Type.NUMBER,
-                                                          description="New V setpoint (p.u.)."),
-                        "setpoint_change": genai.types.Schema(type=genai.types.Type.NUMBER,
-                                                              description="Delta V setpoint (p.u.)."),
-                        "p_change_mw": genai.types.Schema(type=genai.types.Type.NUMBER,
-                                                          description="Delta active output (MW)."),
-                    },
-                    required=["unit"],
-                )),
-            "combine": genai.types.Schema(type=genai.types.Type.BOOLEAN,
-                                          description="Also test all actions combined."),
-            "warning_margin": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Warning margin (default 0.01 p.u. or 10 pp)."),
-            "outage": genai.types.Schema(type=genai.types.Type.STRING,
-                                         description="Line/trafo out throughout."),
+            ),
         },
     ),
-)
-
-_look_ahead = genai.types.FunctionDeclaration(
-    name="look_ahead",
-    description=(
+    _declare(
+        "look_ahead",
         "Forecast horizon scan (default 24h): upcoming violation episodes, decision lead times, main causes, "
-        "smallest sufficient preventive actions, and forecast-error robustness."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "start_timestamp": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Horizon start prefix (default: clock or forecast start)."),
-            "hours": genai.types.Schema(type=genai.types.Type.NUMBER,
-                                        description="Horizon hours (default 24, max 72)."),
-            "elements": genai.types.Schema(
-                type=genai.types.Type.ARRAY, items=genai.types.Schema(type=genai.types.Type.STRING),
-                description="Subset of buses/lines/trafos (default: all)."),
-            "uncertainty_pct": genai.types.Schema(
-                type=genai.types.Type.NUMBER,
-                description="Forecast error stress % (+demand, -renewables; default 5)."),
-            "max_episodes": genai.types.Schema(
-                type=genai.types.Type.INTEGER,
-                description="Severe episodes analyzed in full (default 5)."),
-            "data_source": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="'forecasts' (default) or 'measurements'."),
+        "smallest sufficient preventive actions, and forecast-error robustness.",
+        model=_bs.LookAheadRequest,
+        descs={
+            "start_timestamp": "Horizon start prefix (default: clock or forecast start).",
+            "hours": "Horizon hours (default 24, max 72).",
+            "elements": "Subset of buses/lines/trafos (default: all).",
+            "uncertainty_pct": "Forecast error stress % (+demand, -renewables; default 5).",
+            "max_episodes": "Severe episodes analyzed in full (default 5).",
         },
+        props={"data_source": _str_prop("'forecasts' (default) or 'measurements'.")},
     ),
-)
-
-_record_investigation = genai.types.FunctionDeclaration(
-    name="record_investigation",
-    description=(
+    _declare(
+        "record_investigation",
         "Record all investigation hypotheses (supported/refuted/untested) once done, before answering. "
-        "Supported/refuted require evidence tool names (and matching investigate `factor`). "
-        "Untested requires missing_tool and missing_kind ('analysis'|'data')."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "symptom": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="Investigated symptom."),
-            "hypotheses": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(
-                    type=genai.types.Type.OBJECT,
-                    properties={
-                        "hypothesis": genai.types.Schema(type=genai.types.Type.STRING,
-                                                         description="One-line cause hypothesis."),
-                        "verdict": genai.types.Schema(type=genai.types.Type.STRING,
-                                                      enum=["supported", "refuted", "untested"]),
-                        "evidence": genai.types.Schema(
-                            type=genai.types.Type.ARRAY, items=genai.types.Schema(type=genai.types.Type.STRING),
-                            description="Deciding tool names (supported/refuted)."),
-                        "finding": genai.types.Schema(
-                            type=genai.types.Type.STRING,
-                            description="One-sentence finding with figures."),
-                        "missing_tool": genai.types.Schema(
-                            type=genai.types.Type.STRING,
-                            description="Untested: tool needed (inputs/outputs)."),
-                        "missing_kind": genai.types.Schema(
-                            type=genai.types.Type.STRING, enum=["analysis", "data"],
-                            description="Untested: 'analysis' (missing computation) or 'data' (missing external input)."),
-                        "factor": genai.types.Schema(
-                            type=genai.types.Type.STRING,
-                            description="Matching investigate factor name, if any."),
-                    },
-                    required=["hypothesis", "verdict"],
-                )),
+        "Supported/refuted require evidence tool names (and matching investigate `factor`). Untested requires "
+        "missing_tool and missing_kind ('analysis'|'data').",
+        props={
+            "symptom": _str_prop("Investigated symptom."),
+            "hypotheses": _arr_obj_prop(
+                {
+                    "hypothesis": _str_prop("One-line cause hypothesis."),
+                    "verdict": _str_prop(enum=["supported", "refuted", "untested"]),
+                    "evidence": _arr_str_prop("Deciding tool names (supported/refuted)."),
+                    "factor": _str_prop("Matching investigate factor name, if any."),
+                    "finding": _str_prop("One-sentence finding with figures."),
+                    "missing_tool": _str_prop("Untested: tool needed (inputs/outputs)."),
+                    "missing_kind": _str_prop(
+                        "Untested: 'analysis' (missing computation) or 'data' (missing external input).",
+                        enum=["analysis", "data"],
+                    ),
+                },
+                required=["hypothesis", "verdict"],
+            ),
         },
         required=["symptom", "hypotheses"],
     ),
-)
-
-
-_S = genai.types.Schema
-_T = genai.types.Type
-
-_get_data_quality = genai.types.FunctionDeclaration(
-    name="get_data_quality",
-    description=(
-        "Quality report of loaded measurements/forecasts: coverage, gaps, measured reactive columns, "
-        "implausible values, and voltage-controlled units not following measured Q. Runs no study."
-    ),
-    parameters=_S(type=_T.OBJECT, properties={}),
-)
-
-_set_load_power_factor = genai.types.FunctionDeclaration(
-    name="set_load_power_factor",
-    description=(
-        "Change or reset the session's default load power factor (for later studies). "
-        "For one-off studies pass `load_power_factor` on that tool instead."
-    ),
-    parameters=_S(
-        type=_T.OBJECT,
-        properties={
-            "value": _S(type=_T.NUMBER, description="Lagging pf, 0.5–1.0."),
-            "reset": _S(type=_T.BOOLEAN, description="Reset to default."),
-        },
-    ),
-)
-
-_describe_network = genai.types.FunctionDeclaration(
-    name="describe_network",
-    description=(
-        "Query the CIM/semantic layer for element identity and topology (each fact carries its basis: "
-        "stated/named/inferred/unknown). Supports units, loads, switches, feeders, data provenance, "
-        "voltage_levels, substations, external_grid, summary, around (with PF-checked tie restoration), "
-        "select (semantic query), issues, changes (proposal CIM diff), and model (CIM coverage)."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "about": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                enum=["summary", "units", "loads", "voltage_levels", "substations", "external_grid", "switches",
-                      "feeders", "data", "around", "select", "issues", "changes", "model"],
-                description="Aspect to describe (default 'summary')."),
-            "element": genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description="For 'around': element/substation/mRID. For 'select': phrase (e.g. 'solar units on feeder X')."),
-        },
-    ),
-)
-
-_read_network_tables = genai.types.FunctionDeclaration(
-    name="read_network_tables",
-    description="Read raw pandapower element tables (bus, line, trafo, switch, load, sgen, gen, storage, ext_grid).",
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "tables": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(
-                    type=genai.types.Type.STRING,
-                    enum=["bus", "line", "trafo", "switch", "load", "sgen", "gen", "storage", "ext_grid"]),
-                description="Tables to read (default all)."),
-        },
-    ),
-)
-
-_declare_network_facts = genai.types.FunctionDeclaration(
-    name="declare_network_facts",
-    description=(
-        "Record operator-stated unit energy sources or load categories (never guess; 'unknown' withdraws). "
-        "Wind/solar declarations are used by renewable scaling."
-    ),
-    parameters=genai.types.Schema(
-        type=genai.types.Type.OBJECT,
-        properties={
-            "units": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(
-                    type=genai.types.Type.OBJECT,
-                    properties={
-                        "unit": genai.types.Schema(type=genai.types.Type.STRING,
-                                                   description="Unit name or bus."),
-                        "source": genai.types.Schema(
-                            type=genai.types.Type.STRING,
-                            enum=["wind", "solar", "hydro", "bioenergy", "thermal", "nuclear", "storage",
-                                  "conventional", "other", "unknown"]),
-                    },
-                    required=["unit", "source"],
-                )),
-            "loads": genai.types.Schema(
-                type=genai.types.Type.ARRAY,
-                items=genai.types.Schema(
-                    type=genai.types.Type.OBJECT,
-                    properties={
-                        "load": genai.types.Schema(type=genai.types.Type.STRING, description="Load name."),
-                        "category": genai.types.Schema(
-                            type=genai.types.Type.STRING,
-                            enum=["residential", "commercial", "industrial", "commercial_industrial", "rural",
-                                  "agricultural", "ev_charging", "data_centre", "heat_pump", "network", "other",
-                                  "unknown"]),
-                    },
-                    required=["load", "category"],
-                )),
-            "reset": genai.types.Schema(type=genai.types.Type.BOOLEAN,
-                                        description="Withdraw all declarations."),
-        },
-    ),
-)
-
-_set_generator_model = genai.types.FunctionDeclaration(
-    name="set_generator_model",
-    description=(
-        "List (no args) or update per-unit reactive control ('voltage'|'power_factor'|'fixed_q'), limits, "
-        "or dispatchability on the base network (only when operator asks)."
-    ),
-    parameters=_S(
-        type=_T.OBJECT,
-        properties={
-            "changes": _S(
-                type=_T.ARRAY,
-                description="Items of {unit, setting, control|value|on}.",
-                items=_S(
-                    type=_T.OBJECT,
-                    properties={
-                        "unit": _S(type=_T.STRING, description="Unit name."),
-                        "setting": _S(type=_T.STRING, enum=list(tools.GENERATOR_SETTINGS),
-                                      description="control→`control`; vm_pu/pf/q_mvar/q_min_mvar/q_max_mvar→`value`; absorbing/dispatchable→`on`."),
-                        "control": _S(type=_T.STRING, enum=list(tools.GENERATOR_CONTROLS),
-                                      description="For setting='control'."),
-                        "value": _S(type=_T.NUMBER, description="For numeric settings."),
-                        "on": _S(type=_T.BOOLEAN, description="For absorbing/dispatchable."),
-                    },
-                    required=["unit", "setting"],
-                ),
-            ),
-            "reset": _S(type=_T.BOOLEAN, description="Reset all units as loaded."),
-        },
-    ),
-)
-
-_set_unit_costs = genai.types.FunctionDeclaration(
-    name="set_unit_costs",
-    description=(
-        "List (no args) or update unit/external-grid/load costs (c0/c1/c2, up/down redispatch, Q price/band, "
-        "DR/relief) used to price flexibility options."
-    ),
-    parameters=_S(
-        type=_T.OBJECT,
-        properties={
-            "changes": _S(
-                type=_T.ARRAY,
-                description="Items of {unit, field, value|to_default}.",
-                items=_S(
-                    type=_T.OBJECT,
-                    properties={
-                        "unit": _S(type=_T.STRING, description="Unit/load name or 'External grid'."),
-                        "field": _S(type=_T.STRING, enum=list(tools.COST_FIELDS),
-                                    description="Cost field to set."),
-                        "value": _S(type=_T.NUMBER, description="New value."),
-                        "to_default": _S(type=_T.BOOLEAN, description="Reset field to default."),
-                    },
-                    required=["unit", "field"],
-                ),
-            ),
-            "reset": _S(type=_T.BOOLEAN, description="Reset all costs to defaults."),
-        },
-    ),
-)
-
-_rename_elements = genai.types.FunctionDeclaration(
-    name="rename_elements",
-    description="List (no args) or rename buses, lines, trafos, loads, or units when the operator asks.",
-    parameters=_S(
-        type=_T.OBJECT,
-        properties={
-            "changes": _S(
-                type=_T.ARRAY,
-                items=_S(
-                    type=_T.OBJECT,
-                    properties={
-                        "element_type": _S(type=_T.STRING, enum=["bus", "line", "trafo", "load", "gen", "sgen"]),
-                        "element": _S(type=_T.STRING, description="Current name, label, or index."),
-                        "name": _S(type=_T.STRING, description="New unique name (empty restores original)."),
-                    },
-                    required=["element_type", "element", "name"],
-                ),
-            ),
-            "reset": _S(type=_T.BOOLEAN, description="Restore all original names."),
-        },
-    ),
-)
-
-_edit_proposal = genai.types.FunctionDeclaration(
-    name="edit_proposal",
-    description=(
+    _declare(
+        "edit_proposal",
         "Create or append edits to a what-if network proposal (base is never modified). "
         "Study via `network='<id>'` or `compare_networks`. Pass only fields needed by each `op`. "
-        "If `needs_operator` is returned, ask the operator verbatim; report any `assumed` defaults."
-    ),
-    parameters=_S(
-        type=_T.OBJECT,
-        properties={
-            "proposal": _S(type=_T.STRING, description="Proposal id (letters/digits/'_'/'-'), e.g. 'dc_bus9'."),
-            "edits": _S(
-                type=_T.ARRAY,
-                description="Ordered edits to apply.",
-                items=_S(
-                    type=_T.OBJECT,
-                    properties={
-                        "op": _S(type=_T.STRING, enum=[
-                            "add_load", "add_generator", "add_shunt", "reinforce_line", "upgrade_trafo",
-                            "add_bus_with_connection", "add_bus_with_transformer", "set_in_service",
-                            "set_parameter", "add_line", "add_trafo", "move_element", "scale",
-                            "set_switch", "include_proposal"]),
-                        "name": _S(type=_T.STRING, description="Unique element/bus name (optional on add_line/add_trafo)."),
-                        "bus": _S(type=_T.STRING, description="add_load/generator/shunt: bus name or index."),
-                        "p_mw": _S(type=_T.NUMBER, description="add_load peak MW; add_generator (dispatchable) output MW."),
-                        "pf": _S(type=_T.NUMBER, description="Power factor (add_load default 0.95; add_generator default 1.0)."),
-                        "leading": _S(type=_T.BOOLEAN, description="add_load: true = leading pf."),
-                        "profile": _S(type=_T.STRING, enum=["flat", "follow_bus", "shift"], description="add_load profile."),
-                        "follow": _S(type=_T.STRING, description="follow_bus: reference bus."),
-                        "start_hour": _S(type=_T.INTEGER, description="shift: start hour (0–23)."),
-                        "end_hour": _S(type=_T.INTEGER, description="shift: end hour (1–24)."),
-                        "p_max_mw": _S(type=_T.NUMBER, description="add_generator: capacity MW."),
-                        "p_min_mw": _S(type=_T.NUMBER, description="add_generator: min MW (default 0)."),
-                        "kind": _S(type=_T.STRING, enum=["dispatchable", "pv", "wind", "capacitor", "reactor"],
-                                   description="add_generator or add_shunt kind."),
-                        "control": _S(type=_T.STRING, enum=["voltage", "power_factor", "fixed_q"],
-                                      description="add_generator reactive control."),
-                        "vm_pu": _S(type=_T.NUMBER, description="add_generator (voltage): setpoint p.u."),
-                        "q_min_mvar": _S(type=_T.NUMBER, description="add_generator (voltage): min Q Mvar."),
-                        "q_max_mvar": _S(type=_T.NUMBER, description="add_generator (voltage): max Q Mvar."),
-                        "absorbing": _S(type=_T.BOOLEAN, description="add_generator (power_factor): absorbs Q."),
-                        "dispatchable": _S(type=_T.BOOLEAN, description="add_generator: OPF may move P (default true)."),
-                        "q_mvar": _S(type=_T.NUMBER, description="add_shunt / add_generator (fixed_q): Mvar."),
-                        "line": _S(type=_T.STRING, description="reinforce_line: line name/index."),
-                        "factor": _S(type=_T.NUMBER, description="reinforce_line or scale multiplier (0–10)."),
-                        "trafo": _S(type=_T.STRING, description="upgrade_trafo: trafo name/index."),
-                        "new_sn_mva": _S(type=_T.NUMBER, description="upgrade_trafo: new MVA rating."),
-                        "connect_to": _S(type=_T.STRING, description="add_bus_with_connection/transformer: existing bus."),
-                        "vn_kv": _S(type=_T.NUMBER, description="add_bus_with_transformer: new bus kV."),
-                        "length_km": _S(type=_T.NUMBER, description="Line length km (optional on add_bus_with_transformer)."),
-                        "line_like": _S(type=_T.STRING, description="Existing line to copy conductor from."),
-                        "std_type": _S(type=_T.STRING, description="add_line/bus_with_connection: pandapower line std_type."),
-                        "line_std_type": _S(type=_T.STRING, description="add_bus_with_transformer: line std_type."),
-                        "trafo_like": _S(type=_T.STRING, description="New trafo: existing trafo to copy."),
-                        "trafo_std_type": _S(type=_T.STRING, description="New trafo: pandapower std_type."),
-                        "sn_mva": _S(type=_T.NUMBER, description="New trafo: MVA/unit."),
-                        "vk_percent": _S(type=_T.NUMBER, description="New trafo: vk %."),
-                        "vkr_percent": _S(type=_T.NUMBER, description="New trafo: vkr %."),
-                        "pfe_kw": _S(type=_T.NUMBER, description="New trafo: iron loss kW."),
-                        "i0_percent": _S(type=_T.NUMBER, description="New trafo: i0 %."),
-                        "shift_degree": _S(type=_T.NUMBER, description="New trafo: phase shift °."),
-                        "vn_hv_kv": _S(type=_T.NUMBER, description="New trafo: rated HV kV."),
-                        "vn_lv_kv": _S(type=_T.NUMBER, description="New trafo: rated LV kV."),
-                        "tap_side": _S(type=_T.STRING, enum=["hv", "lv"], description="New trafo: tap side."),
-                        "tap_step_percent": _S(type=_T.NUMBER, description="New trafo: %/tap."),
-                        "tap_min": _S(type=_T.INTEGER, description="New trafo: min tap."),
-                        "tap_max": _S(type=_T.INTEGER, description="New trafo: max tap."),
-                        "tap_pos": _S(type=_T.INTEGER, description="New trafo: tap pos."),
-                        "parallel": _S(type=_T.INTEGER, description="New trafo/add_line: parallel units (1–4)."),
-                        "max_loading_percent": _S(type=_T.NUMBER, description="New trafo: loading limit %."),
-                        "min_vm_pu": _S(type=_T.NUMBER, description="New bus: min V p.u."),
-                        "max_vm_pu": _S(type=_T.NUMBER, description="New bus: max V p.u."),
-                        "element_type": _S(type=_T.STRING, enum=[
-                            "ext_grid", "bus", "line", "trafo", "trafo3w", "load", "sgen", "gen", "shunt",
-                            "storage", "impedance"],
-                            description="set_in_service/set_parameter/move_element/scale: element type."),
-                        "element": _S(type=_T.STRING, description="Target element name/label/index."),
-                        "elements": _S(type=_T.ARRAY, items=_S(type=_T.STRING), description="scale: multiple elements."),
-                        "all": _S(type=_T.BOOLEAN, description="scale: true = all of element_type."),
-                        "from_bus": _S(type=_T.STRING, description="add_line: start bus."),
-                        "to_bus": _S(type=_T.STRING, description="add_line/move_element: destination bus."),
-                        "hv_bus": _S(type=_T.STRING, description="add_trafo: one existing bus."),
-                        "lv_bus": _S(type=_T.STRING, description="add_trafo: other existing bus."),
-                        "end": _S(type=_T.STRING, enum=["from", "to"], description="move_element (line): end to move."),
-                        "proposal": _S(type=_T.STRING, description="include_proposal: source proposal id."),
-                        "in_service": _S(type=_T.BOOLEAN, description="set_in_service: true/false."),
-                        "switch": _S(type=_T.STRING, description="set_switch: switch name/index/mRID."),
-                        "closed": _S(type=_T.BOOLEAN, description="set_switch: true=close, false=open."),
-                        "field": _S(type=_T.STRING, description="set_parameter: column (e.g. vm_pu, tap_pos, max_i_ka)."),
-                        "value": _S(type=_T.NUMBER, description="set_parameter: numeric value."),
-                        "enabled": _S(type=_T.BOOLEAN, description="set_parameter: boolean value."),
-                    },
-                    required=["op"],
-                ),
-            ),
-            "replace": _S(type=_T.BOOLEAN, description="Replace edits instead of appending (default false)."),
+        "If `needs_operator` is returned, ask the operator verbatim; report any `assumed` defaults.",
+        model=_bs.ProposalEditRequest,
+        descs={
+            "proposal": "Proposal id (letters/digits/'_'/'-'), e.g. 'dc_bus9'.",
+            "replace": "Replace edits instead of appending (default false).",
+        },
+        overrides={
+            "edits": _arr_obj_prop(_EDIT_ITEM_PROPS, required=["op"], description="Ordered edits to apply."),
         },
         required=["proposal", "edits"],
     ),
-)
-
-_compare_networks = genai.types.FunctionDeclaration(
-    name="compare_networks",
-    description=(
-        "Compare base (or `against`) vs proposal (or up to 6 `proposals`) at the same operating point "
-        "(study='rsa'|'n1'|'opf') or over a window (study='scan'). Returns diffs and ranking table."
+    _declare(
+        "get_data_quality",
+        "Quality report of loaded measurements/forecasts: coverage, gaps, measured reactive columns, "
+        "implausible values, and voltage-controlled units not following measured Q. Runs no study.",
     ),
-    parameters=_S(
-        type=_T.OBJECT,
-        properties={
-            "proposal": _S(type=_T.STRING, description="Proposal id to compare."),
-            "proposals": _S(type=_T.ARRAY, items=_S(type=_T.STRING), description="Up to 6 proposal ids to rank."),
-            "against": _S(type=_T.STRING, description="Reference proposal id instead of base."),
-            "study": _S(type=_T.STRING, enum=["rsa", "n1", "opf", "scan"],
-                        description="'rsa' (default), 'n1', 'opf', or 'scan' (window)."),
-            "start_timestamp": _S(type=_T.STRING, description="scan: start prefix."),
-            "end_timestamp": _S(type=_T.STRING, description="scan: end prefix."),
-            "step_size": _S(type=_T.INTEGER, description="scan: every Nth tick."),
-            "load_scaling_factor": _S(type=_T.NUMBER, description=_LOAD_SCALING_DESC),
-            "vm_lower_pu": _S(type=_T.NUMBER, description=_VM_LOWER_DESC),
-            "vm_upper_pu": _S(type=_T.NUMBER, description=_VM_UPPER_DESC),
-            "max_line_loading_pct": _S(type=_T.NUMBER, description=_MAX_LINE_LOADING_DESC),
-            "max_trafo_loading_pct": _S(type=_T.NUMBER, description=_MAX_TRAFO_LOADING_DESC),
+    _declare(
+        "set_load_power_factor",
+        "Change or reset the session's default load power factor (for later studies). For one-off studies "
+        "pass `load_power_factor` on that tool instead.",
+        props={
+            "value": _num_prop("Lagging pf, 0.5–1.0."),
+            "reset": _bool_prop("Reset to default."),
         },
     ),
-)
-
-
-_flexibility_over_time = genai.types.FunctionDeclaration(
-    name="flexibility_over_time",
-    description=(
-        "Multi-moment flexibility: study='hold' (how long an option holds), 'plan' (steady multi-period "
-        "dispatch plan), or 'security' (hour-by-hour N-1 security cost above cheapest)."
+    _declare(
+        "set_generator_model",
+        "List (no args) or update per-unit reactive control ('voltage'|'power_factor'|'fixed_q'), limits, "
+        "or dispatchability on the base network (only when operator asks).",
+        model=_bs.GeneratorModelRequest,
+        descs={"reset": "Reset all units as loaded."},
+        overrides={
+            "changes": _arr_obj_prop(
+                {
+                    "unit": _str_prop("Unit name."),
+                    "setting": _str_prop(
+                        "control→`control`; vm_pu/pf/q_mvar/q_min_mvar/q_max_mvar→`value`; "
+                        "absorbing/dispatchable→`on`.",
+                        enum=["control", "vm_pu", "pf", "q_mvar", "q_min_mvar", "q_max_mvar",
+                              "absorbing", "dispatchable"],
+                    ),
+                    "control": _str_prop("For setting='control'.", enum=["voltage", "power_factor", "fixed_q"]),
+                    "value": _num_prop("For numeric settings."),
+                    "on": _bool_prop("For absorbing/dispatchable."),
+                },
+                required=["unit", "setting"],
+                description="Items of {unit, setting, control|value|on}.",
+            ),
+        },
     ),
-    parameters=_S(
-        type=_T.OBJECT,
-        properties={
-            "study": _S(type=_T.STRING, enum=["hold", "plan", "security"]),
-            "option": _S(type=_T.STRING, description="hold: option ref (e.g. 'S3:cheapest')."),
-            "start": _S(type=_T.STRING, description="plan/security: start moment (default: clock)."),
-            "end": _S(type=_T.STRING, description="plan/security: end moment."),
-            "hours": _S(type=_T.NUMBER, description="Window hours without end (default 6)."),
-            "moments": _S(type=_T.INTEGER, description="plan/security: evenly spaced moments, 2–12 (default 6)."),
-            "n1": _S(type=_T.STRING, enum=["preventive", "corrective", "both"],
-                     description="security: N-1 mode (default preventive)."),
-            "screen_n1": _S(type=_T.BOOLEAN, description="hold: run N-1 screen at each moment."),
-            "objective": _S(type=_T.STRING, enum=["least_disturbance", "cheapest"], description="plan objective."),
-            "steadiness": _S(type=_T.NUMBER, description="plan: steadiness weight 0–10 (default 1)."),
-            "ramp_pct_per_h": _S(type=_T.NUMBER, description="plan: ramp limit, % capacity/h."),
-            "load_scaling_factor": _S(type=_T.NUMBER, description=_LOAD_SCALING_DESC),
-            "hold_units": _S(type=_T.ARRAY, items=_S(type=_T.STRING),
-                             description="plan/security: units held at schedule."),
-            "branch_limits": _S(type=_T.OBJECT, description=_BRANCH_LIMITS_DESC),
+    _declare(
+        "describe_network",
+        "Query the CIM/semantic layer for element identity and topology (each fact carries its basis: "
+        "stated/named/inferred/unknown). Supports units, loads, switches, feeders, data provenance, "
+        "voltage_levels, substations, external_grid, summary, around (with PF-checked tie restoration), "
+        "select (semantic query), issues, changes (proposal CIM diff), and model (CIM coverage).",
+        props={
+            "about": _str_prop(
+                "Aspect to describe (default 'summary').",
+                enum=["summary", "units", "loads", "voltage_levels", "substations", "external_grid",
+                      "switches", "feeders", "data", "around", "select", "issues", "changes", "model"],
+            ),
+            "element": _str_prop(
+                "For 'around': element/substation/mRID. For 'select': phrase (e.g. 'solar units on feeder X')."
+            ),
+        },
+    ),
+    _declare(
+        "read_network_tables",
+        "Read raw pandapower element tables (bus, line, trafo, switch, load, sgen, gen, storage, ext_grid).",
+        props={
+            "tables": _arr_str_prop(
+                "Tables to read (default all).",
+                enum=["bus", "line", "trafo", "switch", "load", "sgen", "gen", "storage", "ext_grid"],
+            ),
+        },
+    ),
+    _declare(
+        "declare_network_facts",
+        "Record operator-stated unit energy sources or load categories (never guess; 'unknown' withdraws). "
+        "Wind/solar declarations are used by renewable scaling.",
+        model=_bs.DeclarationRequest,
+        descs={"reset": "Withdraw all declarations."},
+        overrides={
+            "units": _arr_obj_prop(
+                {
+                    "unit": _str_prop("Unit name or bus."),
+                    "source": _str_prop(enum=[
+                        "wind", "solar", "hydro", "bioenergy", "thermal", "nuclear",
+                        "storage", "conventional", "other", "unknown",
+                    ]),
+                },
+                required=["unit", "source"],
+            ),
+            "loads": _arr_obj_prop(
+                {
+                    "load": _str_prop("Load name."),
+                    "category": _str_prop(enum=[
+                        "residential", "commercial", "industrial", "commercial_industrial",
+                        "rural", "agricultural", "ev_charging", "data_centre", "heat_pump",
+                        "network", "other", "unknown",
+                    ]),
+                },
+                required=["load", "category"],
+            ),
+        },
+    ),
+    _declare(
+        "set_unit_costs",
+        "List (no args) or update unit/external-grid/load costs (c0/c1/c2, up/down redispatch, Q price/band, "
+        "DR/relief) used to price flexibility options.",
+        model=_bs.CostsRequest,
+        descs={"reset": "Reset all costs to defaults."},
+        overrides={
+            "changes": _arr_obj_prop(
+                {
+                    "unit": _str_prop("Unit/load name or 'External grid'."),
+                    "field": _str_prop(
+                        "Cost field to set.",
+                        enum=[
+                            "cost_eur_per_mwh", "cost_eur_per_mw2h", "cost_eur_per_h",
+                            "up_eur_per_mwh", "down_eur_per_mwh", "q_eur_per_mvarh",
+                            "q_band_tan_phi", "q_penalty_eur_per_mvarh", "dr_share_pct",
+                            "dr_eur_per_mwh", "relief_eur_per_mwh",
+                        ],
+                    ),
+                    "value": _num_prop("New value."),
+                    "to_default": _bool_prop("Reset field to default."),
+                },
+                required=["unit", "field"],
+                description="Items of {unit, field, value|to_default}.",
+            ),
+        },
+    ),
+    _declare(
+        "rename_elements",
+        "List (no args) or rename buses, lines, trafos, loads, or units when the operator asks.",
+        model=_bs.NamesRequest,
+        descs={"reset": "Restore all original names."},
+        overrides={
+            "changes": _arr_obj_prop(
+                {
+                    "element_type": _str_prop(enum=["bus", "line", "trafo", "load", "gen", "sgen"]),
+                    "element": _str_prop("Current name, label, or index."),
+                    "name": _str_prop("New unique name (empty restores original)."),
+                },
+                required=["element_type", "element", "name"],
+            ),
+        },
+    ),
+    _declare(
+        "compare_networks",
+        "Compare base (or `against`) vs proposal (or up to 6 `proposals`) at the same operating point "
+        "(study='rsa'|'n1'|'opf') or over a window (study='scan'). Returns diffs and ranking table.",
+        model=_bs.CompareNetworksRequest,
+        descs={
+            "proposal": "Proposal id to compare.",
+            "proposals": "Up to 6 proposal ids to rank.",
+            "against": "Reference proposal id instead of base.",
+            "start_timestamp": "scan: start prefix.",
+            "end_timestamp": "scan: end prefix.",
+            "step_size": "scan: every Nth tick.",
+            **_GRID_DESCS,
+        },
+        overrides={
+            "study": _str_prop("'rsa' (default), 'n1', 'opf', or 'scan' (window).",
+                               enum=["rsa", "n1", "opf", "scan"]),
+        },
+    ),
+    _declare(
+        "flexibility_over_time",
+        "Multi-moment flexibility: study='hold' (how long an option holds), 'plan' (steady multi-period "
+        "dispatch plan), or 'security' (hour-by-hour N-1 security cost above cheapest).",
+        model=_bs.PlanRequest,
+        descs={
+            "start": "plan/security: start moment (default: clock).",
+            "end": "plan/security: end moment.",
+            "hours": "Window hours without end (default 6).",
+            "moments": "plan/security: evenly spaced moments, 2–12 (default 6).",
+            "objective": "plan objective.",
+            "steadiness": "plan: steadiness weight 0–10 (default 1).",
+            "ramp_pct_per_h": "plan: ramp limit, % capacity/h.",
+            "load_scaling_factor": _LOAD_SCALING_DESC,
+            "hold_units": "plan/security: units held at schedule.",
+            "branch_limits": _BRANCH_LIMITS_DESC,
+        },
+        overrides={
+            "study": _str_prop(enum=["hold", "plan", "security"]),
+            "option": _str_prop("hold: option ref (e.g. 'S3:cheapest')."),
+            "n1": _str_prop("security: N-1 mode (default preventive).",
+                            enum=["preventive", "corrective", "both"]),
+            "screen_n1": _bool_prop("hold: run N-1 screen at each moment."),
         },
         required=["study"],
     ),
-)
+]
+
 
 def hidden_tool_names() -> frozenset[str]:
     """Tools withheld from the model this turn: the semantic layer's when it is
@@ -1683,143 +926,23 @@ def hidden_tool_names() -> frozenset[str]:
     return frozenset(hidden)
 
 
-def tools_for_model() -> list:
+TOOLS: list[ToolBundle] = [ToolBundle(function_declarations=list(_DECLARATIONS))]
+JSON_SCHEMA_TOOLS: list[dict[str, Any]] = to_json_schema_tools(TOOLS)
+
+
+def tools_for_model() -> list[ToolBundle]:
     """The declarations the model is given: all of TOOLS, less the hidden ones."""
     hidden = hidden_tool_names()
     if not hidden:
         return TOOLS
-    return [genai.types.Tool(function_declarations=[fd for t in TOOLS for fd in t.function_declarations
-                                                    if fd.name not in hidden])]
+    return [ToolBundle(function_declarations=[
+        fd for t in TOOLS for fd in t.function_declarations if fd.name not in hidden
+    ])]
 
 
-TOOLS: list = [
-    genai.types.Tool(
-        function_declarations=[
-            _locate_network_element,
-            _get_current_timestamp,
-            _advance_timestamp,
-            _get_current_conditions,
-            _get_element_timeseries,
-            _run_rsa,
-            _simulate_contingency,
-            _simulate_all_contingencies,
-            _optimize_contingency,
-            _optimize_flexibility,
-            _evaluate_kpis,
-            _kpis_over_time,
-            _scan_rsa_over_time,
-            _find_worst_case_timestamp,
-            _scan_scenarios,
-            _compare_results,
-            _run_probabilistic_rsa,
-            _optimize_robust_flexibility,
-            _compute_flexibility_envelope,
-            _compute_hosting_capacity,
-            _compute_historical_risk,
-            _compute_violation_attribution,
-            _investigate,
-            _test_prevention,
-            _look_ahead,
-            _record_investigation,
-            _edit_proposal,
-            _get_data_quality,
-            _set_load_power_factor,
-            _set_generator_model,
-            _describe_network,
-            _read_network_tables,
-            _declare_network_facts,
-            _set_unit_costs,
-            _rename_elements,
-            _compare_networks,
-            _flexibility_over_time,
-        ]
-    )
-]
-
-# ---------------------------------------------------------------------------
-# Uniformly expose data_source / timestamp on every timeseries-reading tool.
-# The LLM decides which dataset a query needs; tools default to measurements.
-# Injected programmatically so the set stays consistent as tools are added.
-#
-# An omitted argument is not always the default: within one question the loop
-# carries the value an earlier call used (validators.TurnOperatingPoint),
-# except for the field a question compares (a proposal with the base, the
-# forecast with the measurements, two power factors). The descriptions say so.
-# ---------------------------------------------------------------------------
-_DATA_SOURCE_SCHEMA_DESC = "'measurements'|'forecasts'. Omitted: kept from earlier in this question."
-_LOAD_PF_SCHEMA_DESC = "Load pf (0.5–1). Omitted: kept from earlier in this question."
-# Point-in-time tools also study the network's own operating point as loaded.
-_POINT_DATA_SOURCE_SCHEMA_DESC = "'measurements'|'forecasts'|'nominal'. Omitted: kept from earlier in this question."
-_TIMESTAMP_SCHEMA_DESC = "ISO prefix. Omitted: kept from earlier in this question."
-_NETWORK_SCHEMA_DESC = "'base' or proposal id. Omitted: kept from earlier in this question."
-
-# Which shared arguments each tool takes is part of its row in `tool_registry`.
-for _tool in TOOLS:
-    for _fd in _tool.function_declarations or []:
-        _row = REGISTRY[_fd.name]
-        if not (_row.network or _row.load_pf or _row.data_source or _row.timestamp):
-            continue
-        if _fd.parameters is None:
-            _fd.parameters = genai.types.Schema(type=genai.types.Type.OBJECT, properties={})
-        if _fd.parameters.properties is None:
-            _fd.parameters.properties = {}
-        props = _fd.parameters.properties
-        if _row.network and "network" not in props:
-            props["network"] = genai.types.Schema(
-                type=genai.types.Type.STRING, description=_NETWORK_SCHEMA_DESC
-            )
-        if _row.load_pf:
-            # Every study that assigns a tick: its load power factor.
-            props.setdefault("load_power_factor", genai.types.Schema(
-                type=genai.types.Type.NUMBER, description=_LOAD_PF_SCHEMA_DESC))
-        if _row.data_source and "data_source" not in props:
-            props["data_source"] = genai.types.Schema(
-                type=genai.types.Type.STRING,
-                description=(_POINT_DATA_SOURCE_SCHEMA_DESC if _row.data_source == POINT
-                             else _DATA_SOURCE_SCHEMA_DESC),
-            )
-        if _row.timestamp and "timestamp" not in props:
-            props["timestamp"] = genai.types.Schema(
-                type=genai.types.Type.STRING, description=_TIMESTAMP_SCHEMA_DESC
-            )
-
-
+# Automatically wired from `REGISTRY` + `REGISTERED_HANDLERS` / `tools.<name>`
+# so no separate 37-line dispatch table has to be maintained by hand.
 TOOL_DISPATCH: dict[str, Callable] = {
-    "locate_network_element": tools.locate_network_element,
-    "get_current_timestamp": tools.get_current_timestamp,
-    "advance_timestamp": tools.advance_timestamp,
-    "get_current_conditions": tools.get_current_conditions,
-    "get_element_timeseries": tools.get_element_timeseries,
-    "run_rsa": tools.run_rsa,
-    "simulate_contingency": tools.simulate_contingency,
-    "simulate_all_contingencies": tools.simulate_all_contingencies,
-    "optimize_contingency": tools.optimize_contingency,
-    "optimize_flexibility": tools.optimize_flexibility,
-    "evaluate_kpis": tools.evaluate_kpis,
-    "kpis_over_time": tools.kpis_over_time,
-    "scan_rsa_over_time": tools.scan_rsa_over_time,
-    "find_worst_case_timestamp": tools.find_worst_case_timestamp,
-    "scan_scenarios": tools.scan_scenarios,
-    "compare_results": tools.compare_results,
-    "run_probabilistic_rsa": tools.run_probabilistic_rsa,
-    "optimize_robust_flexibility": tools.optimize_robust_flexibility,
-    "compute_flexibility_envelope": tools.compute_flexibility_envelope,
-    "compute_hosting_capacity": tools.compute_hosting_capacity,
-    "compute_historical_risk": tools.compute_historical_risk,
-    "compute_violation_attribution": tools.compute_violation_attribution,
-    "investigate": tools.investigate,
-    "test_prevention": tools.test_prevention,
-    "look_ahead": tools.look_ahead,
-    "record_investigation": tools.record_investigation,
-    "edit_proposal": tools.edit_proposal,
-    "get_data_quality": tools.get_data_quality,
-    "set_load_power_factor": tools.set_load_power_factor,
-    "set_generator_model": tools.set_generator_model,
-    "describe_network": tools.describe_network,
-    "read_network_tables": tools.read_network_tables,
-    "declare_network_facts": tools.declare_network_facts,
-    "set_unit_costs": tools.set_unit_costs,
-    "rename_elements": tools.rename_elements,
-    "compare_networks": tools.compare_networks,
-    "flexibility_over_time": tools.flexibility_over_time,
+    fd.name: REGISTERED_HANDLERS.get(fd.name) or getattr(tools, fd.name)
+    for fd in _DECLARATIONS
 }

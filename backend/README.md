@@ -13,10 +13,24 @@ time-series in memory and runs pandapower / Pyomo+IPOPT under the hood.
 
 ```
 backend/
-├── main_backend.py          ← FastAPI app + all endpoints (orchestration)
+├── main_backend.py          ← FastAPI app wiring + study orchestration
+├── state.py                 ← Typed AppState, re-entrant RWLock, StudyContext, cooperative cancellation
+├── schemas.py               ← All Pydantic request models (shared by routers & neutral tool schemas)
+├── routers/                 ← Modular synchronous FastAPI APIRouters (9 domain modules)
+│   ├── network_cim.py       ←   network upload/reset/topology/resolve, CIM layer, data series & synthetic
+│   ├── settings.py          ←   scenarios, assumptions, generators, costs, names, progress & cancel
+│   ├── rsa.py               ←   RSA, conditions, scans, worst-case, scenarios, element timeseries
+│   ├── contingency.py       ←   single N-1, full N-1 sweep, post-contingency OPF
+│   ├── flexibility.py       ←   OPF, hold/plan/security-over-time, PQ envelope, hosting capacity
+│   ├── robust.py            ←   probabilistic RSA, robust OPF, historical risk
+│   ├── kpis.py              ←   KPI evaluation & KPIs over time
+│   ├── investigation.py     ←   attribution, Shapley investigate, prevention, look-ahead
+│   └── proposals.py         ←   what-if proposal edits, diff, comparison, discard
+├── timeseries_store.py      ← Dense 2D NumPy matrix store for measurements & forecasts
+├── cim_utils.py             ← Shared CIM UUIDv5 namespaces & XML/text helpers
 ├── rsa_engine.py            ← Real-time security assessment (power flow + limits; a 1e-6 float tolerance)
 ├── ca_engine.py             ← Contingency assessment (single outage)
-├── flex_engine.py           ← Pyomo + IPOPT optimizer, Ybus helpers
+├── flex_engine.py           ← Pyomo + IPOPT optimizer, unified OPF builder, Ybus helpers
 ├── flex_options.py          ← Several corrective dispatches (strategies), priced
 ├── scopf.py                 ← Security-constrained OPF: N-1 preventive / corrective options
 │                              (load reduced after an outage when units are not enough)
@@ -30,8 +44,10 @@ backend/
 └── network_profiles/        ← Bundled grid profiles (YAML): pglib_case30 (default), cigre_mv
 ```
 
-The files other than `main_backend.py` are computation **engines**;
-`main_backend.py` is the orchestration layer the endpoints live in.
+The files other than `main_backend.py` and `routers/` are computation **engines**
+and typed infrastructure (`state.py`, `schemas.py`, `timeseries_store.py`);
+`routers/` exposes the HTTP routes cleanly as synchronous FastAPI endpoints
+backed by `RWLock` (concurrent reads, exclusive writes) and `StudyContext`.
 `element_names.py` is the exception: a leaf module both the endpoints and
 `rsa_engine.py` import, so that a bus, line or transformer is named identically
 wherever it is reported.
@@ -391,6 +407,9 @@ turn, as on Windows where processes cannot be forked). A worker runs the study f
 nothing, and returns its row with the option sets it created, which the parent keeps under
 fresh ids (`_adopt_option_sets`, refs rewritten). With `progress_id` the run reports how far it
 has got (`GET /api/progress/{id}`, no lock taken); the agent's tool polls it and the app's
+status line updates. Lock-free cancellation endpoints (`POST /api/progress/{id}/cancel` and
+`POST /api/progress/cancel_active`) signal the active `StudyContext.cancel_event` so
+in-flight multi-moment, N-1, or Monte Carlo studies stop cooperatively (returning HTTP 499).
 status line shows it. The backend sets `OMP_NUM_THREADS` and its kin to 1 unless already set:
 IPOPT inherits them, and on these networks multithreaded linear algebra only adds overhead
 (a 9-moment study: 78 s → 52 s in turn, 16 s with 4 workers).

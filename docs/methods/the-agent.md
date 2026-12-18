@@ -380,8 +380,10 @@ use these in studies. In short:
 - The direction of a flow is not checked: near "import" or "export", either sign
   matches.
 - Numbers in code formatting, dates and clock times are not checked.
-- A figure quoted from an earlier question, or from an earlier session, is
-  untraced by construction: only the current question's results count.
+- A figure quoted from an earlier *session* (or from more than one turn back)
+  is untraced by construction. A follow-up question inherits the figures,
+  evidence levels, and element names from the immediately preceding turn's
+  studies (labelled *from an earlier turn* in the evidence card).
 - Only written divisions, and counts written as a share of a written total
   ("95 % — 190 of 200 samples"), are recognised as derivations; a sum or a
   difference is untraced.
@@ -402,13 +404,16 @@ use these in studies. In short:
 
 | What | Where |
 | --- | --- |
-| The loop, duplicate calls, the step limit, what the model sees, the session log | `llm_agent/agent/loop.py` |
-| Tool declarations, the registry of shared arguments, the wrappers | `tool_schemas.py`, `tool_registry.py`, `tools.py` |
+| The loop, parallel read-only tool calls, streaming, cooperative cancellation, session log | `llm_agent/agent/loop.py` |
+| Neutral JSON Schema tool declarations (derived from `backend/schemas.py`), registry, HTTP wrappers | `tool_schemas.py`, `tool_registry.py`, `tools.py`, `providers/schema.py` |
 | Operating point, parameter validation, result consistency | `validators.py` |
+| Unified single-pass turn analysis (`TurnAnalysisContext` + typed `Finding` hierarchy) | `turn_analysis.py` |
 | Provenance, characterisation, completeness | `provenance.py`, `characterisation.py`, `completeness.py` |
 | What each element is, its links, the operator's declarations | `backend/semantics.py`; the entity checks: `entities.py` |
 | Answer review, the card's audit data, staleness | `reflection.py`, `trace.py`, `staleness.py` |
-| Evidence levels, the reading check | `evidence.py`, `robustness.py` (re-runs through `tools.unrecorded`) |
+| Evidence levels, the asynchronous reading check | `evidence.py`, `robustness.py` (re-runs through `tools.unrecorded`) |
+| Plotly chart builders (modular by domain, `RENDERER_MAP`) | `llm_agent/agent/renderers/` |
+| Modular Streamlit UI (native upload dialogs, evidence card, advisor panel, cancel button) | `llm_agent/app.py`, `llm_agent/ui/` |
 | The advisor, session context, reports | `recommender.py`, `session_context.py`, `report.py`, `tailored_report.py` |
 | The system prompt | `system_prompt.py`; how to report a study, sent with its result: `reporting_notes.py` |
 | Graders and task suites | `evaluation/` |

@@ -14,15 +14,14 @@ from __future__ import annotations
 
 import time
 
-from google.genai import types
-
 from . import usage
 from .discovery import cache
+from .providers.schema import ToolBundle, ToolDeclaration, ToolSchema
 
-_TOOL = types.Tool(function_declarations=[types.FunctionDeclaration(
+_TOOL = ToolBundle(function_declarations=[ToolDeclaration(
     name="get_time",
     description="Return the current time. Always call this tool to answer.",
-    parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+    parameters=ToolSchema(type="object", properties={}),
 )])
 _SYSTEM = "You are testing tool calling. Answer only by calling the get_time tool."
 _PROMPT = "What time is it? Use the get_time tool."

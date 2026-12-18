@@ -38,7 +38,9 @@ def test_rows_are_well_formed():
 
 
 def test_the_app_keeps_no_label_list_of_its_own():
-    assert "_TOOL_LABELS" not in APP.read_text(encoding="utf-8")
+    files = [APP] + sorted((APP.parent / "ui").glob("*.py"))
+    for path in files:
+        assert "_TOOL_LABELS" not in path.read_text(encoding="utf-8"), path
 
 
 def test_the_deterministic_opf_is_not_called_robust():
