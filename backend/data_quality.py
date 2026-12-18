@@ -103,6 +103,8 @@ def parse(content: bytes) -> tuple[dict, list, dict]:
 def has_reactive(dataset: dict) -> dict:
     """{"consumption": bool, "production": bool} — which reactive columns a
     dataset carries."""
+    if hasattr(dataset, "has_reactive") and callable(dataset.has_reactive):
+        return dataset.has_reactive()
     first = next(iter(dataset.values()), None) if dataset else None
     cols = set(first.columns) if first is not None else set()
     return {"consumption": "consumption_q" in cols, "production": "production_q" in cols}
@@ -122,7 +124,10 @@ def quality(dataset: dict, notes: dict | None = None, voltage_substations: set |
     findings: list[dict] = []
     if not dataset:
         return {"reactive": {"consumption": False, "production": False}, "findings": findings}
-    frame = pd.concat([df.assign(_t=t) for t, df in dataset.items()], ignore_index=True)
+    if hasattr(dataset, "to_long_frame") and callable(dataset.to_long_frame):
+        frame = dataset.to_long_frame()
+    else:
+        frame = pd.concat([df.assign(_t=t) for t, df in dataset.items()], ignore_index=True)
     reactive = {"consumption": "consumption_q" in frame, "production": "production_q" in frame}
 
     for col, info in (notes.get("interpolated") or {}).items():

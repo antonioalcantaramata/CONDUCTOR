@@ -36,29 +36,22 @@ from __future__ import annotations
 
 import json
 import re
-import uuid
 import xml.etree.ElementTree as ET
+
+try:
+    from backend import cim_utils as _cu
+except ImportError:
+    import cim_utils as _cu
 
 CIM_NS = "http://iec.ch/TC57/CIM100#"
 CDR_NS = "urn:conductor:semantics#"
 RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-_ID_NS = uuid.UUID("6f1c2a3e-1d7b-5c4e-9a8f-0c0d0c7a0b12")
+_ID_NS = _cu.EXPORT_ID_NS
 
 
-_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-
-
-def _urn(mrid: str) -> str:
-    """The resource IRI of an mRID: a UUID as urn:uuid; any other identifier (some CIM models use their
-    own) percent-encoded under CONDUCTOR's namespace, so the IRI stays valid."""
-    from urllib.parse import quote
-    text = str(mrid)
-    return f"urn:uuid:{text}" if _UUID.fullmatch(text) else f"urn:conductor:mrid:{quote(text, safe='')}"
-
-
-def _child_id(parent: str, part) -> str:
-    """A derived identifier for a part (a terminal, a transformer end, a unit)."""
-    return str(uuid.uuid5(_ID_NS, f"{parent}|{part}"))
+_UUID = _cu.UUID_RE
+_urn = _cu.urn
+_child_id = _cu.export_child_id
 
 
 class _Graph:

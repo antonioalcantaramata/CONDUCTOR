@@ -39,18 +39,35 @@ shipped. Uploaded data are saved in `data_files/`, also only on your machine.
 
 ## Conversations
 
-- **New conversation** (sidebar) clears the chat and the advisor's discussions;
-  the loaded network, data, proposals and settings stay.
-- Changing the model during a conversation keeps the conversation.
-- Renaming elements keeps the conversation; CONDUCTOR uses the new names from
-  then on.
+CONDUCTOR keeps multiple conversations persisted locally on disk
+(`llm_agent/conversations/`, gitignored), grouped by the active network so
+threads from one grid are never mixed with another:
+
+- **New conversation** (sidebar) saves the current thread (if non-empty) and
+  starts a fresh chat; the loaded network, data, proposals and settings stay.
+- **Switching conversations** (sidebar, under **Conversations**) restores the
+  full interactive thread — messages, Plotly charts, evidence cards and advisor
+  discussions — at any time, including after restarting the app.
+- **Agent-suggested titles:** after the first turn, CONDUCTOR sets an instant
+  working title and asks the active model in the background (without blocking
+  the answer) for a concise 3–6 word title. Hover any conversation in the
+  sidebar to **rename** it in place (pencil icon — a user-chosen title is never
+  overwritten) or **delete** it (trash icon).
+- **Shared grid state:** proposals and settings belong to the network rather
+  than an individual thread. If you change a setting in one conversation and
+  reopen another, earlier answers automatically display a *Computed under other
+  settings* note with a **Rerun** button.
+- Changing the model or renaming elements during a conversation keeps the
+  conversation.
 
 ## Session context: continuing another day
 
-A conversation ends when the app closes; what a network keeps (above) does not
-include what was asked, found and decided. A **session context** does.
+While individual conversations are persisted in full on your machine, a
+**session context** distils a session into a portable, compact Markdown summary
+you can inject as background into a brand-new conversation or share with a
+colleague.
 
-**Save** — in the sidebar, **Session context → Save** writes one Markdown file:
+**Save** — in the sidebar, **Context → Save** writes one Markdown file:
 
 - what was loaded and the settings in force;
 - every question, the studies that ran with their key arguments, and their
@@ -69,7 +86,7 @@ file** gives you a copy to keep or share.
 **Continue** — on the next start, the launch screen asks: *Continue from an
 earlier session on this network?* It lists the contexts saved for the network
 loaded, newest first, and starts **without** one unless you choose. You can
-also load a context file, here or later under **Session context** in the
+also load a context file, here or later under **Context** in the
 sidebar; one written for another network says so.
 
 **What the agents do with it** — both CONDUCTOR and the advisor receive it as
@@ -86,7 +103,7 @@ turns and every decision.
 
 ## The session report
 
-**Export session report** (sidebar) offers two HTML files that open offline in
+**Export** (sidebar) offers two HTML session report files that open offline in
 any browser.
 
 **Raw — the complete record:**

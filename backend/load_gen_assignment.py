@@ -4,11 +4,12 @@
 # In[1]:
 
 
+import collections
 import re
-import pandas as pd
-import numpy as np
-import os
 import unicodedata
+
+import numpy as np
+import pandas as pd
 
 from element_names import measurement_name
 
@@ -44,144 +45,61 @@ def normalize(text):
 # In[3]:
 
 
+_SUB_INDEX_CACHE: collections.OrderedDict = collections.OrderedDict()
+_SUB_INDEX_MAX = 32
+
+
+def _substation_index(substations):
+    """Pre-normalized lookup tables for a substation list (cached)."""
+    key = tuple(substations)
+    hit = _SUB_INDEX_CACHE.get(key)
+    if hit is not None:
+        _SUB_INDEX_CACHE.move_to_end(key)
+        return hit
+    normalized = [normalize(s) for s in key]
+    exact: dict[str, str] = {}
+    prefix3: dict[str, list[str]] = {}
+    for orig, norm in zip(key, normalized):
+        exact.setdefault(norm, orig)
+        if len(norm) >= 3:
+            prefix3.setdefault(norm[:3], []).append(orig)
+    entry = (key, normalized, exact, prefix3)
+    _SUB_INDEX_CACHE[key] = entry
+    while len(_SUB_INDEX_CACHE) > _SUB_INDEX_MAX:
+        _SUB_INDEX_CACHE.popitem(last=False)
+    return entry
+
+
 def match_substation(name, substations):
     """
-    Match a bus name to its corresponding substation name based on exact match, 
+    Match a bus name to its corresponding substation name based on exact match,
     prefix match, or fallback on partial component match.
-
-    Parameters:
-    -----------
-    name : str
-        The bus name to match.
-
-    substations : list of str
-        A list of known substation names.
-
-    Returns:
-    --------
-    str or None
-        The matched substation name, or None if no match is found.
     """
-    normalized_subs = [normalize(s) for s in substations]
+    if not substations:
+        return None
+    orig_subs, normalized_subs, exact, prefix3 = _substation_index(substations)
     name_norm = normalize(name)
 
-    for i, sub in enumerate(normalized_subs):
-        if name_norm == sub:
-            return substations[i]
-    for i, sub in enumerate(normalized_subs):
+    hit = exact.get(name_norm)
+    if hit is not None:
+        return hit
+    for orig, sub in zip(orig_subs, normalized_subs):
         if name_norm.startswith(sub + " ") or name_norm.startswith(sub + "-"):
-            return substations[i]
+            return orig
     # Last resort: a three-letter prefix shared by a word of the name and a
     # substation. Accepted only when it points at exactly one substation —
     # "Bus_13" shares "bus" with every "Bus_*", and the first-match version
     # gave it Bus_1's load while reporting nothing unmatched.
     parts = re.split(r'[\s\-()]', name_norm)
-    candidates = {
-        i for part in parts if len(part) >= 3
-        for i, sub in enumerate(normalized_subs) if part[:3] == sub[:3]
-    }
-    if len({substations[i] for i in candidates}) == 1:
-        return substations[candidates.pop()]
+    matched: set[str] = set()
+    for part in parts:
+        if len(part) >= 3:
+            matched.update(prefix3.get(part[:3], ()))
+            if len(matched) > 1:
+                return None
+    if len(matched) == 1:
+        return next(iter(matched))
     return None
-
-
-# In[4]:
-
-
-def aggregated_measurements_substation(timestamp_input):
-    """
-    Function to aggregate smart meter data for different substations in a sample system.
-    The function reads the data from an Excel file, processes it by combining columns, 
-    filtering data based on a given timestamp, and calculates the total production and 
-    consumption for each substation.
-
-    Parameters:
-    -----------
-    timestamp_input : str
-        A string representing the timestamp (in a format convertible by pandas to datetime) 
-        for which the measurements need to be aggregated.
-
-    Returns:
-    --------
-    pd.DataFrame
-        A DataFrame containing aggregated production and consumption values for each substation 
-        at the specified timestamp. Columns include 'Station', 'Consumption', and 'Production'.
-    """
-    
-    # Get the current working directory to locate the data file
-    current_directory = os.getcwd()
-    
-    # Define the file path for the smart meter data
-    smart_meter_data = os.path.join(current_directory, 'CDK_Data_Sample.xlsx')
-    
-    # Step 1: Load the data from the Excel file into a pandas DataFrame
-    df = pd.read_excel(smart_meter_data, engine='calamine', header=[0])
-
-    # Step 2: Remove the first two rows to clean up the data (skip irrelevant data)
-    df = df.iloc[2:]
-
-    # Step 3: Extract new column names from the second row onward and append them to the existing columns
-    new_col_parts = df.iloc[0, 1:].astype(str).tolist()
-    df.columns = [df.columns[0]] + [f"{df.columns[i]}+{new_col_parts[i-1]}" for i in range(1, len(df.columns))]
-    
-    # Step 4: Drop the first row now that its information has been incorporated into column names
-    df = df.iloc[1:].reset_index(drop=True)
-
-    # Step 5: Combine the 'Date' and 'Time' columns into a single 'Date&time' column
-    df['Date&time'] = pd.to_datetime(df.iloc[:, 0].astype(str) + ' ' + df.iloc[:, 1].astype(str), errors='coerce')
-    
-    # Step 6: Drop the original 'Date' and 'Time' columns after combining them
-    df.drop(df.columns[[0, 1]], axis=1, inplace=True)
-    
-    # Step 7: Reorder columns so 'Date&time' appears first
-    cols = ['Date&time'] + [col for col in df.columns if col != 'Date&time']
-    df = df[cols]
-    
-    # Step 8: Set 'Date&time' as the DataFrame index for easy filtering
-    df.set_index('Date&time', inplace=True)
-
-    # Step 9: Convert the input timestamp to a pandas datetime object
-    timestamp = pd.to_datetime(timestamp_input)
-
-    # Step 10: Filter the data to obtain the row corresponding to the input timestamp
-    row = df.loc[[timestamp]]
-
-    # Step 11: Define the names of all substations for which data will be aggregated
-    station_names = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot',
-                     'Golf', 'Hotel', 'India', 'Juliet North', 'Juliet South',
-                     'Kilo', 'Lima', 'Mike', 'November', 'Oscar']
-
-    # Step 12: Prepare a list to store the results for each station
-    results = []
-    
-    # Step 13: Loop over each station and calculate the production and consumption sums
-    for station in station_names:
-        # Step 13.1: Find all columns associated with the current station
-        station_cols = [col for col in row.columns if str(col).startswith(station)]
-    
-        # Step 13.2: Calculate the sum of production values (columns ending with '-2')
-        production_cols = [col for col in station_cols if str(col).endswith('-2')]
-        sum_of_prod_values = np.nansum(row[production_cols].values)
-    
-        # Step 13.3: Calculate the sum of consumption values (columns ending with '-1')
-        consumption_cols = [col for col in station_cols if str(col).endswith('-1')]
-        sum_of_cons_values = np.nansum(row[consumption_cols].values)
-    
-        # Step 13.4: Convert the production and consumption sums to kWh (dividing by 1000)
-        production_sum = sum_of_prod_values / 1000
-        consumption_sum = sum_of_cons_values / 1000
-    
-        # Step 13.5: Store the results for the current station
-        results.append({'substation_name': station, 'consumption': consumption_sum, 'production': production_sum})
-    
-    # Step 14: Convert the results list to a DataFrame
-    measurement_prod_cons = pd.DataFrame(results)
-
-    # Step 15: Rename 'India' to 'India'
-    measurement_prod_cons['substation_name'] = measurement_prod_cons['substation_name'].replace('India', 'India')
-    
-    # Step 15: Return the final DataFrame containing the aggregated production and consumption
-    return measurement_prod_cons
 
 
 # In[5]:
@@ -258,18 +176,7 @@ def assign_load_values_from_measurements(net, measurement_prod_cons, substations
         The updated pandapower network with p_mw and q_mvar assigned to net.load.
     """
 
-    # -------- Step 1: Standardize names in bus and load --------
-    if 'Gl Dampmike C afg Load' in net.bus['name'].values:
-        net.bus['name'] = net.bus['name'].replace({'Gl Dampmike C afg Load': 'Mike 10kV'})
-        net.load['name'] = net.load['name'].replace({'00 Gl Dampværk Load': '00 Vær Load'})
-
-    # -------- Step 2: Drop unwanted load entries --------
-    # Check if any of the unwanted load names are present
-    names_to_drop = ['Blok 5', 'Blok 6', 'Diesel generatorer']
-    if any(name in net.load['name'].values for name in names_to_drop):
-        net.load = net.load[~net.load['name'].isin(names_to_drop)].copy()
-
-    # -------- Steps 3–4: each load's bus name and the measurement it matches --------
+    # -------- Steps 1–2: each load's bus name and the measurement it matches --------
     label_loads(net, measurement_prod_cons, substations)
 
     # -------- Step 5: Assign active power (p_mw) using external measurement data --------

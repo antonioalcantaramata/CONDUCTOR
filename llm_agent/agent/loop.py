@@ -11,13 +11,16 @@ Public API:
 
 from __future__ import annotations
 
+import contextvars
 import datetime
 import hashlib
 import json
 import logging
 import os
 import pathlib
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable
 
 from . import tools as _tools_module
@@ -63,6 +66,7 @@ from .validators import (
 from .provenance import is_clarifying_question
 from .providers import (
     assistant_message,
+    call_provider,
     describe_provider,
     get_provider,
     tool_message,
@@ -111,6 +115,10 @@ EARLIER_TURNS = 2
 # familiar path still resolves.
 # ---------------------------------------------------------------------------
 session_log: list[dict] = []
+_LOG_LOCK = threading.Lock()
+_latest_by_conversation: dict[str, dict] = {}
+_pending_reading_checks: dict[str, Future] = {}
+_READING_POOL: ThreadPoolExecutor | None = None
 _LOG_DIR = pathlib.Path(SESSION_LOG_DIR)
 _LATEST = _LOG_DIR / "last_session.jsonl"
 _log_path: pathlib.Path | None = None
@@ -244,10 +252,33 @@ def _cim_context(results: list[dict]) -> dict:
     return {"cim_context": resolved} if resolved else {}
 
 
+def _reading_pool() -> ThreadPoolExecutor:
+    global _READING_POOL
+    if _READING_POOL is None:
+        _READING_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="reading_check")
+    return _READING_POOL
+
+
+def pending_reading_check(turn_key: str) -> Future | None:
+    """Return the background reading-check Future for `turn_key`, if one is running."""
+    with _LOG_LOCK:
+        return _pending_reading_checks.get(turn_key)
+
+
+def pop_pending_reading_check(turn_key: str) -> Future | None:
+    """Remove and return the background reading-check Future for `turn_key`."""
+    with _LOG_LOCK:
+        return _pending_reading_checks.pop(turn_key, None)
+
+
 def _append_to_log(record: dict) -> None:
     """Append one turn record to this run's session log."""
-    session_log.append(record)
-    _write_record(record)
+    with _LOG_LOCK:
+        session_log.append(record)
+        conv = record.get("conversation_id")
+        if conv:
+            _latest_by_conversation[conv] = record
+        _write_record(record)
 
 
 def log_event(record: dict) -> None:
@@ -297,12 +328,15 @@ def latest_record_for(user_message: str, conversation_id: str) -> dict | None:
     before logging. A record without a key (written before keys existed) is
     matched by its prompt.
     """
-    record = session_log[-1] if session_log else None
+    with _LOG_LOCK:
+        record = _latest_by_conversation.get(conversation_id)
+        if record is None or (session_log and record not in session_log):
+            record = session_log[-1] if session_log else None
+        attempt = _attempt_counter.get(conversation_id, 0)
     if not isinstance(record, dict):
         return None
     key = record.get("turn_key")
     if key:
-        attempt = _attempt_counter.get(conversation_id, 0)
         return record if key == _turn_key(user_message, conversation_id, attempt) else None
     return record if record.get("user") == user_message else None
 
@@ -314,8 +348,10 @@ def run_agent_turn(
     on_event: Callable[[str, dict], None] | None = None,
     reflection: str | None = None,
     earlier_context: str | None = None,
-    reading_check: bool | None = None,
+    reading_check: bool | str | None = None,
     deep: bool = False,
+    on_text_chunk: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str, list]:
     """
     Execute one user turn in the digital twin agentic loop.
@@ -357,13 +393,15 @@ def run_agent_turn(
     # Generate conversation ID if not provided (for attempt counting)
     if conversation_id is None:
         conversation_id = f"session_{id(history)}"
-    if conversation_id not in _attempt_counter:
-        _attempt_counter[conversation_id] = 0
-    _attempt_counter[conversation_id] += 1
-    attempt_number = _attempt_counter[conversation_id]
+    with _LOG_LOCK:
+        if conversation_id not in _attempt_counter:
+            _attempt_counter[conversation_id] = 0
+        _attempt_counter[conversation_id] += 1
+        attempt_number = _attempt_counter[conversation_id]
 
     # 1. Clear per-turn tool results so Streamlit renders only this turn's charts.
     _tools_module._last_tool_results.clear()
+    turn_captured_results: list[tuple[str, dict]] = []
 
     # 2. Append user message to history.
     history = list(history)  # shallow copy to avoid mutating caller's list
@@ -443,305 +481,413 @@ def run_agent_turn(
     # lacks, and where its draft sits (taken out of the returned history too).
     deep_reminded = False
     deep_draft_at: int | None = None
+    # Cached backend context fetched during reflection so we don't repeat the
+    # exact same HTTP calls when writing the turn record if the answer stayed the same.
+    cached_facts_for: str | None = None
+    cached_network_facts: dict | None = None
+    cached_cim_ctx: dict | None = None
+
+    def _check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            if on_event:
+                on_event("cancelled", {"reason": "Study cancelled by operator."})
+            raise _tools_module.TurnCancelledError("Study cancelled by operator.")
 
     try:
-        while turns_used < max_turns and stuck_on is None:
-            turns_used += 1
-            logger.debug("Agent turn %d / %d", turns_used, max_turns)
+        with _tools_module.with_cancel_event(cancel_event), _tools_module.capture_results(turn_captured_results):
+            while turns_used < max_turns and stuck_on is None:
+                _check_cancelled()
+                turns_used += 1
+                logger.debug("Agent turn %d / %d", turns_used, max_turns)
 
-            # 4a. Call the model (the provider handles retry on transient errors).
-            if on_event:
-                on_event("llm_call", {"turn": turns_used})
-            waited = []
-
-            def _watch(event: str, data: dict, _waited=waited) -> None:
-                if event == "retry":
-                    _waited.append(True)
+                # 4a. Call the model (the provider handles retry on transient errors).
                 if on_event:
-                    on_event(event, data)
+                    on_event("llm_call", {"turn": turns_used})
+                waited = []
 
-            started = time.perf_counter()
-            response = provider.chat(
-                messages=_messages_for_model(history, turn_start),
-                tools=tools_for_model(),
-                system=system_prompt,
-                on_event=_watch,
-            )
-            model_calls += 1
-            timing["model_s"] += time.perf_counter() - started
-            timing["waited_for_rate_limit"] = timing["waited_for_rate_limit"] or bool(waited)
-            reported = _usage.prompt_tokens_from(response.raw)
-            if reported:
-                prompt_tokens.append(reported)
-            produced = _usage.output_tokens_from(response.raw)
-            if produced:
-                output_tokens.append(produced)
-            cached = _usage.cached_tokens_from(response.raw)
-            if cached is not None:
-                cached_tokens.append(cached)
-            if not waited:      # a latency measured across retries means nothing
-                _usage.record_latency(getattr(provider, "name", "unknown"), getattr(provider, "model", ""),
-                                      time.perf_counter() - started)
-
-            # 4b. Append model response to history.
-            history.append(assistant_message(response))
-
-            # 4c. No tool calls → we have a draft answer.
-            if not response.wants_tools:
-                final_text = response.text
-                turn_status = "completed"
-
-                # 4c-0. Deep Research: an investigation about to answer
-                # without its depth is reminded once of what it has not done.
-                # It may do it, or say why it does not apply.
-                missing = _deep_missing(turn_tool_calls, turn_tool_results) if deep and not deep_reminded else []
-                if missing:
-                    deep_reminded = True
-                    deep_draft_at = len(history) - 1
+                def _watch(event: str, data: dict, _waited=waited) -> None:
+                    if event == "retry":
+                        _waited.append(True)
                     if on_event:
-                        on_event("deep_reminder", {"missing": missing})
-                    history.append(make_user_message(
-                        "Deep Research, before you answer: you have not yet " + "; ".join(missing) + ". Do them "
-                        "now, or say in the answer why they do not apply here."))
-                    continue
+                        on_event(event, data)
 
-                # 4c-i. Optionally grade the draft and hand the findings back.
-                # Only once per turn: a second pass could oscillate, and the
-                # cost of an unbounded loop is not worth the marginal catch.
-                if reflection_mode != OFF and not reflected:
-                    reflected = True
-                    draft_record = {
-                        "user": user_message,
-                        "grid": _grid_facts(),
-                        "tool_calls": turn_tool_calls,
-                        "tool_results": turn_tool_results,
-                        "network_facts": _network_facts(turn_tool_results, final_text),
-                        **_cim_context(turn_tool_results),
-                    }
-                    checked = time.perf_counter()
-                    findings, prov_report, conflicts, gaps = check_all(final_text, draft_record)
-                    timing["checks_s"] += time.perf_counter() - checked
-                    show = reflection_mode == INFORM and bool(findings or conflicts or gaps)
-                    message = format_message(findings, conflicts, gaps) if show else ""
-                    reflection_record = Reflection(
-                        mode=reflection_mode,
-                        draft=final_text,
-                        findings=findings,
-                        report=prov_report,
-                        shown=show,
-                        conflicts=conflicts,
-                        gaps=gaps,
-                        message=message,
-                    )
-                    if on_event:
-                        on_event("reflection", {
-                            "mode": reflection_mode,
-                            "triggered": bool(findings or conflicts or gaps),
-                            "shown": show,
-                            "n_findings": len(findings),
-                            "n_conflicts": len(conflicts),
-                            "n_gaps": len(gaps),
-                        })
-                    if show:
-                        # The findings enter as a user-role message: the agent
-                        # is being told something about its draft, and is free
-                        # to answer again, revise, or call a tool. Nothing here
-                        # forces a change.
-                        logger.info(
-                            "Reflection surfaced %d grounding finding(s), %d "
-                            "characterisation conflict(s) and %d gap(s) to the agent.",
-                            len(findings), len(conflicts), len(gaps))
-                        reflection_at = len(history) - 1
-                        history.append(make_user_message(message))
-                        continue
-
-                break
-
-            # 4d. Execute each tool call and append its result.
-            repeated_a_failure = False
-            for call in response.tool_calls:
-                tool_name = call.name
-                kwargs, inherited = turn_operating_point.resolve(
-                    call.name, without_form_blanks(call.args or {}), _TOOL_ARGS.get(call.name)
-                )
-                if inherited:
-                    logger.info("Inherited %s for %s from earlier in the turn.",
-                                sorted(inherited), tool_name)
-
-                key = _call_key(tool_name, kwargs)
-                if key in turn_seen_calls:
-                    # The same tool with the same arguments, nothing changed
-                    # since: answer from the earlier call instead of running it
-                    # again (a model repeating a study, or retrying one that
-                    # failed for a reason a retry cannot fix).
-                    same_as, earlier = turn_seen_calls[key]
-                    result = _reuse(same_as, earlier)
-                    if "error" in result:
-                        tool_error_count += 1
-                        turn_operating_point.rollback()
-                        repeated_a_failure = True
-                        if told_it_failed:
-                            stuck_on = tool_name
-                    logger.info("Reused %s: identical to call %d of this question.", tool_name, same_as)
-                    if on_event:
-                        on_event("tool_reused", {"name": tool_name, "same_as": same_as,
-                                                 "failed": "error" in result})
-                    call_record = {"name": tool_name, "args": kwargs, "reused_from": same_as}
-                    if inherited:
-                        call_record["inherited"] = inherited
-                    turn_tool_calls.append(call_record)
-                    turn_tool_results.append({"name": tool_name, "result": result})
-                    history.append(tool_message(tool_name, result, call_id=call.id))
-                    continue
-
-                tool_fn = None if tool_name in hidden else TOOL_DISPATCH.get(tool_name)
-                checked = time.perf_counter()
-                verdict = validate_call(tool_name, kwargs)
-                timing["checks_s"] += time.perf_counter() - checked
-                ran_s = None
-                grid_context = None          # what the CIM layer says about the elements the result names
-                if tool_fn is None:
-                    result = {"error": f"Unknown tool: {tool_name}"}
-                    tool_error_count += 1
-                    turn_operating_point.rollback()
-                elif verdict.rejected:
-                    # A validated solver given invalid parameters returns a
-                    # confidently wrong answer, so impossible parameterisations
-                    # are refused before execution. The model reads the
-                    # structured error and corrects itself.
-                    result = verdict.as_tool_error(tool_name)
-                    tool_error_count += 1
-                    turn_operating_point.rollback()
-                    logger.warning("Rejected %s call: %s", tool_name,
-                                   [i.render() for i in verdict.rejections])
-                    if on_event:
-                        on_event("tool_rejected", {
-                            "name": tool_name,
-                            "problems": [i.message for i in verdict.rejections],
-                        })
-                else:
-                    try:
-                        if on_event:
-                            on_event("tool_start", {"name": tool_name, "args": kwargs})
-                            # A long study's progress, as it runs (tools._post_following).
-                            _tools_module.progress_hook = (
-                                lambda text, name=tool_name: on_event("tool_progress", {"name": name, "text": text}))
-                        ran = time.perf_counter()
-                        try:
-                            result = tool_fn(**kwargs)
-                        finally:
-                            ran_s = time.perf_counter() - ran
-                            timing["studies_s"] += ran_s
-                            _tools_module.progress_hook = None
-                        chart_copy = _attach_call_args(tool_name, result, kwargs)
-                        if isinstance(result, dict) and "error" in result:
-                            # Values that produced no result are not the turn's.
-                            turn_operating_point.rollback()
-                        # Check the result against itself before the model sees
-                        # it; findings are attached, never substituted. The
-                        # call's own parameter warnings come first: an unusual
-                        # value the study ran with qualifies everything after.
-                        checked = time.perf_counter()
-                        parameters = [Issue(WARN, "parameter_warning", i.field, i.message)
-                                      for i in verdict.warnings]
-                        findings = validate_result(tool_name, result)
-                        findings += turn_consistency.observe(tool_name, result)
-                        timing["checks_s"] += time.perf_counter() - checked
-                        if parameters or findings:
-                            result = annotate(result, parameters + findings)
-                            logger.warning("Integrity warnings from %s: %s", tool_name,
-                                           [i.render() for i in parameters + findings])
-                        if on_event and parameters:
-                            on_event("parameter_warning", {
-                                "name": tool_name,
-                                "problems": [i.message for i in parameters],
-                            })
-                        if on_event and findings:
-                            on_event("integrity_warning", {
-                                "name": tool_name,
-                                "problems": [i.message for i in findings],
-                            })
-                        # The elements the result names as a problem, linked to the CIM layer: the logged
-                        # result keeps the links, the model's copy what the layer says each one is.
-                        linked = time.perf_counter()
-                        links, grid_context = _grid_context.link(tool_name, result, kwargs)
-                        timing["checks_s"] += time.perf_counter() - linked
-                        if links:
-                            result = {**result, _grid_context.LINKS_KEY: links}
-                            # The answer card reads its own copy (`_attach_call_args`): it carries the links too.
-                            if chart_copy is not None:
-                                chart_copy[_grid_context.LINKS_KEY] = links
-                        if on_event:
-                            on_event("tool_done", {"name": tool_name, "result": result,
-                                                   "duration_s": round(ran_s, 3)})
-                    except Exception as exc:  # noqa: BLE001
-                        logger.exception("Tool %s raised an exception", tool_name)
-                        result = {"error": str(exc), "tool": tool_name}
-                        tool_error_count += 1
-                        turn_operating_point.rollback()
-                        if on_event:
-                            on_event("tool_error", {"name": tool_name, "error": str(exc)})
-
-                logger.debug("Tool %s result keys: %s", tool_name, list(result.keys()) if isinstance(result, dict) else type(result))
-
-                call_record = {"name": tool_name, "args": kwargs}
-                if inherited:
-                    call_record["inherited"] = inherited
-                if ran_s is not None:
-                    call_record["duration_s"] = round(ran_s, 3)
-                compact = _compact_for_model(tool_name, result)
-                # How to report the study goes to the model only: guidance, not a figure to log. So does what
-                # the CIM layer says about the elements it names: the logged result keeps only the links.
-                model_result = _grid_context.with_context(
-                    with_reporting_note(tool_name, _grid_context.without_links(compact)), grid_context)
-                turn_tool_calls.append(call_record)
-                turn_tool_results.append({"name": tool_name,
-                                          "result": _with_model_summary(tool_name, result, compact)})
-                _remember_call(turn_seen_calls, key, len(turn_tool_calls), tool_name, kwargs, result)
-
-                history.append(tool_message(tool_name, model_result, call_id=call.id))
-
-            told_it_failed = told_it_failed or repeated_a_failure
-
-        else:
-            # MAX_AGENT_TURNS reached, or the model repeated a failed call it
-            # had been told would fail again: one last call asking for an
-            # answer from the results so far, rather than ending on a bare
-            # warning. Tools stay declared (some providers refuse tool history
-            # without them); any tool call in the reply is ignored.
-            if stuck_on:
-                logger.warning("%s repeated after failing; asking for an answer from what is known.", stuck_on)
-                why = (f"You repeated a `{stuck_on}` call that had already failed, after being told it "
-                       "would fail the same way.")
-                note = (f"⚠️ CONDUCTOR stopped this question: the model kept repeating a call that had "
-                        f"already failed ({label(stuck_on)})")
-            else:
-                logger.warning("MAX_AGENT_TURNS (%d) reached; asking for an answer from what is known.",
-                               max_turns)
-                why = f"You have used all {max_turns} steps allowed for this question."
-                note = (f"⚠️ CONDUCTOR used all {max_turns} steps allowed for one question "
-                        f"(`DT_MAX_AGENT_TURNS`) before finishing")
-            summary_text = ""
-            try:
                 started = time.perf_counter()
-                response = provider.chat(
-                    messages=_messages_for_model(history, turn_start) + [make_user_message(
-                        f"{why} Do not call any more tools. Answer now from the tool results above: what "
-                        "was found, and plainly what could not be done and why.")],
-                    tools=tools_for_model(), system=system_prompt, on_event=on_event)
+                if on_text_chunk is not None:
+                    def _stream_chunk(delta: str) -> None:
+                        _check_cancelled()
+                        on_text_chunk(delta)
+
+                    response = call_provider(
+                        provider,
+                        messages=_messages_for_model(history, turn_start),
+                        tools=tools_for_model(),
+                        system=system_prompt,
+                        on_event=_watch,
+                        on_text_chunk=_stream_chunk,
+                    )
+                else:
+                    response = provider.chat(
+                        messages=_messages_for_model(history, turn_start),
+                        tools=tools_for_model(),
+                        system=system_prompt,
+                        on_event=_watch,
+                    )
+                _check_cancelled()
                 model_calls += 1
                 timing["model_s"] += time.perf_counter() - started
-                summary_text = (response.text or "").strip()
-            except Exception:  # noqa: BLE001 — the warning below still reaches the operator
-                logger.warning("The final summary call failed.", exc_info=True)
-            stopped = "repeated_failure" if stuck_on else "max_turns"
-            if summary_text:
-                final_text = (f"{summary_text}\n\n*{note.removeprefix('⚠️ ')}; this answer is built from the "
-                              "results so far.*")
-                turn_status = f"{stopped}_summarised"
+                timing["waited_for_rate_limit"] = timing["waited_for_rate_limit"] or bool(waited)
+                reported = _usage.prompt_tokens_from(response.raw)
+                if reported:
+                    prompt_tokens.append(reported)
+                produced = _usage.output_tokens_from(response.raw)
+                if produced:
+                    output_tokens.append(produced)
+                cached = _usage.cached_tokens_from(response.raw)
+                if cached is not None:
+                    cached_tokens.append(cached)
+                if not waited:      # a latency measured across retries means nothing
+                    _usage.record_latency(getattr(provider, "name", "unknown"), getattr(provider, "model", ""),
+                                          time.perf_counter() - started)
+
+                # 4b. Append model response to history.
+                history.append(assistant_message(response))
+
+                # 4c. No tool calls → we have a draft answer.
+                if not response.wants_tools:
+                    final_text = response.text
+                    turn_status = "completed"
+
+                    # 4c-0. Deep Research: an investigation about to answer
+                    # without its depth is reminded once of what it has not done.
+                    # It may do it, or say why it does not apply.
+                    missing = _deep_missing(turn_tool_calls, turn_tool_results) if deep and not deep_reminded else []
+                    if missing:
+                        deep_reminded = True
+                        deep_draft_at = len(history) - 1
+                        if on_event:
+                            on_event("deep_reminder", {"missing": missing})
+                        history.append(make_user_message(
+                            "Deep Research, before you answer: you have not yet " + "; ".join(missing) + ". Do them "
+                            "now, or say in the answer why they do not apply here."))
+                        continue
+
+                    # 4c-i. Optionally grade the draft and hand the findings back.
+                    # Only once per turn: a second pass could oscillate, and the
+                    # cost of an unbounded loop is not worth the marginal catch.
+                    if reflection_mode != OFF and not reflected:
+                        reflected = True
+                        cached_network_facts = _network_facts(turn_tool_results, final_text)
+                        cached_cim_ctx = _cim_context(turn_tool_results)
+                        cached_facts_for = final_text
+                        draft_record = {
+                            "user": user_message,
+                            "grid": _grid_facts(),
+                            "tool_calls": turn_tool_calls,
+                            "tool_results": turn_tool_results,
+                            "network_facts": cached_network_facts,
+                            **cached_cim_ctx,
+                        }
+                        checked = time.perf_counter()
+                        findings, prov_report, conflicts, gaps = check_all(final_text, draft_record)
+                        timing["checks_s"] += time.perf_counter() - checked
+                        show = reflection_mode == INFORM and bool(findings or conflicts or gaps)
+                        message = format_message(findings, conflicts, gaps) if show else ""
+                        reflection_record = Reflection(
+                            mode=reflection_mode,
+                            draft=final_text,
+                            findings=findings,
+                            report=prov_report,
+                            shown=show,
+                            conflicts=conflicts,
+                            gaps=gaps,
+                            message=message,
+                        )
+                        if on_event:
+                            on_event("reflection", {
+                                "mode": reflection_mode,
+                                "triggered": bool(findings or conflicts or gaps),
+                                "shown": show,
+                                "n_findings": len(findings),
+                                "n_conflicts": len(conflicts),
+                                "n_gaps": len(gaps),
+                            })
+                        if show:
+                            # The findings enter as a user-role message: the agent
+                            # is being told something about its draft, and is free
+                            # to answer again, revise, or call a tool. Nothing here
+                            # forces a change.
+                            logger.info(
+                                "Reflection surfaced %d grounding finding(s), %d "
+                                "characterisation conflict(s) and %d gap(s) to the agent.",
+                                len(findings), len(conflicts), len(gaps))
+                            reflection_at = len(history) - 1
+                            history.append(make_user_message(message))
+                            continue
+
+                    break
+
+                # 4d. Execute each tool call and append its result.
+                # When the model emits multiple independent read-only tool calls
+                # in one step, resolve TurnOperatingPoint & validation in order,
+                # dispatch the HTTP studies concurrently, and assemble results in
+                # the exact original call order.
+                repeated_a_failure = False
+                batch_calls = response.tool_calls
+                parallel_prefetched: dict[int, tuple[object, float, Exception | None, list[tuple[str, dict]]]] = {}
+                if len(batch_calls) > 1 and all(
+                    not changes_state(c.name, c.args or {})
+                    and c.name not in ("compare_results", "record_investigation")
+                    for c in batch_calls
+                ):
+                    # Dry-run planning in deterministic order using a snapshot of
+                    # TurnOperatingPoint, only parallelising distinct valid calls.
+                    planned_jobs: list[tuple[int, str, Callable, dict]] = []
+                    seen_in_batch: set[str] = set()
+                    for idx, call in enumerate(batch_calls):
+                        tname = call.name
+                        targs = without_form_blanks(call.args or {})
+                        resolved_kw, _ = turn_operating_point.resolve(tname, targs, _TOOL_ARGS.get(tname))
+                        turn_operating_point.rollback()
+                        k = _call_key(tname, resolved_kw)
+                        if k in turn_seen_calls or k in seen_in_batch:
+                            continue
+                        tfn = None if tname in hidden else TOOL_DISPATCH.get(tname)
+                        if tfn is None:
+                            continue
+                        v = validate_call(tname, resolved_kw)
+                        if v.rejected:
+                            continue
+                        seen_in_batch.add(k)
+                        planned_jobs.append((idx, tname, tfn, resolved_kw))
+                    if len(planned_jobs) > 1:
+                        def _exec_parallel(tfn: Callable, kw: dict):
+                            local_buf: list[tuple[str, dict]] = []
+                            t0 = time.perf_counter()
+                            try:
+                                # Capture into a worker-local bucket (keeping `_RECORDING=True`
+                                # so backend option sets are still remembered), then merge in
+                                # deterministic call order after join.
+                                with _tools_module.capture_results(local_buf, mirror=False):
+                                    res = tfn(**kw)
+                                return res, time.perf_counter() - t0, None, local_buf
+                            except Exception as exc:  # noqa: BLE001
+                                return None, time.perf_counter() - t0, exc, local_buf
+
+                        for _, tname, _, kw in planned_jobs:
+                            if on_event:
+                                on_event("tool_start", {"name": tname, "args": kw})
+                        t_batch = time.perf_counter()
+                        with ThreadPoolExecutor(max_workers=min(8, len(planned_jobs))) as pool:
+                            futs = [
+                                (idx, pool.submit(contextvars.copy_context().run, _exec_parallel, tfn, kw))
+                                for idx, _, tfn, kw in planned_jobs
+                            ]
+                            for idx, fut in futs:
+                                parallel_prefetched[idx] = fut.result()
+                        timing["studies_s"] += time.perf_counter() - t_batch
+
+                for idx, call in enumerate(batch_calls):
+                    tool_name = call.name
+                    kwargs, inherited = turn_operating_point.resolve(
+                        call.name, without_form_blanks(call.args or {}), _TOOL_ARGS.get(call.name)
+                    )
+                    if inherited:
+                        logger.info("Inherited %s for %s from earlier in the turn.",
+                                    sorted(inherited), tool_name)
+
+                    key = _call_key(tool_name, kwargs)
+                    if key in turn_seen_calls:
+                        # The same tool with the same arguments, nothing changed
+                        # since: answer from the earlier call instead of running it
+                        # again (a model repeating a study, or retrying one that
+                        # failed for a reason a retry cannot fix).
+                        same_as, earlier = turn_seen_calls[key]
+                        result = _reuse(same_as, earlier)
+                        if "error" in result:
+                            tool_error_count += 1
+                            turn_operating_point.rollback()
+                            repeated_a_failure = True
+                            if told_it_failed:
+                                stuck_on = tool_name
+                        logger.info("Reused %s: identical to call %d of this question.", tool_name, same_as)
+                        if on_event:
+                            on_event("tool_reused", {"name": tool_name, "same_as": same_as,
+                                                     "failed": "error" in result})
+                        call_record = {"name": tool_name, "args": kwargs, "reused_from": same_as}
+                        if inherited:
+                            call_record["inherited"] = inherited
+                        turn_tool_calls.append(call_record)
+                        turn_tool_results.append({"name": tool_name, "result": result})
+                        history.append(tool_message(tool_name, result, call_id=call.id))
+                        continue
+
+                    tool_fn = None if tool_name in hidden else TOOL_DISPATCH.get(tool_name)
+                    checked = time.perf_counter()
+                    verdict = validate_call(tool_name, kwargs)
+                    timing["checks_s"] += time.perf_counter() - checked
+                    ran_s = None
+                    grid_context = None          # what the CIM layer says about the elements the result names
+                    if tool_fn is None:
+                        result = {"error": f"Unknown tool: {tool_name}"}
+                        tool_error_count += 1
+                        turn_operating_point.rollback()
+                    elif verdict.rejected:
+                        # A validated solver given invalid parameters returns a
+                        # confidently wrong answer, so impossible parameterisations
+                        # are refused before execution. The model reads the
+                        # structured error and corrects itself.
+                        result = verdict.as_tool_error(tool_name)
+                        tool_error_count += 1
+                        turn_operating_point.rollback()
+                        logger.warning("Rejected %s call: %s", tool_name,
+                                       [i.render() for i in verdict.rejections])
+                        if on_event:
+                            on_event("tool_rejected", {
+                                "name": tool_name,
+                                "problems": [i.message for i in verdict.rejections],
+                            })
+                    else:
+                        try:
+                            if idx in parallel_prefetched:
+                                result, ran_s, exc, local_buf = parallel_prefetched[idx]
+                                if exc is not None:
+                                    raise exc
+                                if local_buf:
+                                    for rec_name, rec_val in local_buf:
+                                        _tools_module._record(rec_name, rec_val)
+                                elif isinstance(result, dict):
+                                    _tools_module._record(tool_name, result)
+                            else:
+                                if on_event:
+                                    on_event("tool_start", {"name": tool_name, "args": kwargs})
+                                    # A long study's progress, as it runs (tools._post_following).
+                                    _tools_module.progress_hook = (
+                                        lambda text, name=tool_name: on_event("tool_progress", {"name": name, "text": text}))
+                                ran = time.perf_counter()
+                                try:
+                                    result = tool_fn(**kwargs)
+                                finally:
+                                    ran_s = time.perf_counter() - ran
+                                    timing["studies_s"] += ran_s
+                                    _tools_module.progress_hook = None
+                            chart_copy = _attach_call_args(tool_name, result, kwargs)
+                            if isinstance(result, dict) and "error" in result:
+                                # Values that produced no result are not the turn's.
+                                turn_operating_point.rollback()
+                            # Check the result against itself before the model sees
+                            # it; findings are attached, never substituted. The
+                            # call's own parameter warnings come first: an unusual
+                            # value the study ran with qualifies everything after.
+                            checked = time.perf_counter()
+                            parameters = [Issue(WARN, "parameter_warning", i.field, i.message)
+                                          for i in verdict.warnings]
+                            findings = validate_result(tool_name, result)
+                            findings += turn_consistency.observe(tool_name, result)
+                            timing["checks_s"] += time.perf_counter() - checked
+                            if parameters or findings:
+                                result = annotate(result, parameters + findings)
+                                logger.warning("Integrity warnings from %s: %s", tool_name,
+                                               [i.render() for i in parameters + findings])
+                            if on_event and parameters:
+                                on_event("parameter_warning", {
+                                    "name": tool_name,
+                                    "problems": [i.message for i in parameters],
+                                })
+                            if on_event and findings:
+                                on_event("integrity_warning", {
+                                    "name": tool_name,
+                                    "problems": [i.message for i in findings],
+                                })
+                            # The elements the result names as a problem, linked to the CIM layer: the logged
+                            # result keeps the links, the model's copy what the layer says each one is.
+                            linked = time.perf_counter()
+                            links, grid_context = _grid_context.link(tool_name, result, kwargs)
+                            timing["checks_s"] += time.perf_counter() - linked
+                            if links:
+                                result = {**result, _grid_context.LINKS_KEY: links}
+                                # The answer card reads its own copy (`_attach_call_args`): it carries the links too.
+                                if chart_copy is not None:
+                                    chart_copy[_grid_context.LINKS_KEY] = links
+                            if on_event:
+                                on_event("tool_done", {"name": tool_name, "result": result,
+                                                       "duration_s": round(ran_s, 3)})
+                        except _tools_module.TurnCancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            logger.exception("Tool %s raised an exception", tool_name)
+                            result = {"error": str(exc), "tool": tool_name}
+                            tool_error_count += 1
+                            turn_operating_point.rollback()
+                            if on_event:
+                                on_event("tool_error", {"name": tool_name, "error": str(exc)})
+
+                    logger.debug("Tool %s result keys: %s", tool_name, list(result.keys()) if isinstance(result, dict) else type(result))
+
+                    call_record = {"name": tool_name, "args": kwargs}
+                    if inherited:
+                        call_record["inherited"] = inherited
+                    if ran_s is not None:
+                        call_record["duration_s"] = round(ran_s, 3)
+                    compact = _compact_for_model(tool_name, result)
+                    # How to report the study goes to the model only: guidance, not a figure to log. So does what
+                    # the CIM layer says about the elements it names: the logged result keeps only the links.
+                    model_result = _grid_context.with_context(
+                        with_reporting_note(tool_name, _grid_context.without_links(compact)), grid_context)
+                    turn_tool_calls.append(call_record)
+                    turn_tool_results.append({"name": tool_name,
+                                              "result": _with_model_summary(tool_name, result, compact)})
+                    _remember_call(turn_seen_calls, key, len(turn_tool_calls), tool_name, kwargs, result)
+
+                    history.append(tool_message(tool_name, model_result, call_id=call.id))
+
+                told_it_failed = told_it_failed or repeated_a_failure
+
             else:
-                final_text = (final_text + "\n\n" + note + ". The last partial result is shown above.").strip()
-                turn_status = "repeated_failure" if stuck_on else "max_turns_exceeded"
+                # MAX_AGENT_TURNS reached, or the model repeated a failed call it
+                # had been told would fail again: one last call asking for an
+                # answer from the results so far, rather than ending on a bare
+                # warning. Tools stay declared (some providers refuse tool history
+                # without them); any tool call in the reply is ignored.
+                if stuck_on:
+                    logger.warning("%s repeated after failing; asking for an answer from what is known.", stuck_on)
+                    why = (f"You repeated a `{stuck_on}` call that had already failed, after being told it "
+                           "would fail the same way.")
+                    note = (f"⚠️ CONDUCTOR stopped this question: the model kept repeating a call that had "
+                            f"already failed ({label(stuck_on)})")
+                else:
+                    logger.warning("MAX_AGENT_TURNS (%d) reached; asking for an answer from what is known.",
+                                   max_turns)
+                    why = f"You have used all {max_turns} steps allowed for this question."
+                    note = (f"⚠️ CONDUCTOR used all {max_turns} steps allowed for one question "
+                            f"(`DT_MAX_AGENT_TURNS`) before finishing")
+                summary_text = ""
+                try:
+                    started = time.perf_counter()
+                    response = provider.chat(
+                        messages=_messages_for_model(history, turn_start) + [make_user_message(
+                            f"{why} Do not call any more tools. Answer now from the tool results above: what "
+                            "was found, and plainly what could not be done and why.")],
+                        tools=tools_for_model(), system=system_prompt, on_event=on_event)
+                    model_calls += 1
+                    timing["model_s"] += time.perf_counter() - started
+                    summary_text = (response.text or "").strip()
+                except Exception:  # noqa: BLE001 — the warning below still reaches the operator
+                    logger.warning("The final summary call failed.", exc_info=True)
+                stopped = "repeated_failure" if stuck_on else "max_turns"
+                if summary_text:
+                    final_text = (f"{summary_text}\n\n*{note.removeprefix('⚠️ ')}; this answer is built from the "
+                                  "results so far.*")
+                    turn_status = f"{stopped}_summarised"
+                else:
+                    final_text = (final_text + "\n\n" + note + ". The last partial result is shown above.").strip()
+                    turn_status = "repeated_failure" if stuck_on else "max_turns_exceeded"
+
+    except _tools_module.TurnCancelledError as exc:
+        runner_error = str(exc) or "Study cancelled by operator."
+        turn_status = "cancelled"
+        error_classification = "cancelled"
+        logger.info("Agent turn cancelled by operator.")
+        raise
 
     except RuntimeError as exc:
         # User-friendly error from retry logic
@@ -776,9 +922,6 @@ def run_agent_turn(
         
         logger.exception("Agent turn raised unexpected exception")
 
-    # Calculate execution duration
-    duration_s = round(time.perf_counter() - turn_start_time, 3)
-
     # An answer built on a network proposal names it (sandbox).
     note = proposal_note(final_text, turn_tool_results)
     if note:
@@ -789,8 +932,13 @@ def run_agent_turn(
     # compared; when one changes the conclusion, CONDUCTOR's note about it is
     # kept with the answer (the app shows it in the answer's card). Never fatal.
     reading_report = None
-    if (READING_CHECK if reading_check is None else reading_check) and turn_status == "completed" \
-            and turn_tool_results and not is_clarifying_question(final_text, turn_tool_calls):
+    async_reading = reading_check == "async"
+    run_reading = (READING_CHECK if reading_check is None else bool(reading_check))
+    wants_reading = (
+        run_reading and turn_status == "completed"
+        and bool(turn_tool_results) and not is_clarifying_question(final_text, turn_tool_calls)
+    )
+    if wants_reading and not async_reading:
         checked = time.perf_counter()
         try:
             reading_report = _robustness.check(
@@ -805,6 +953,9 @@ def run_agent_turn(
         if on_event and reading_report is not None:
             on_event("reading_check_done", {"headline": reading_report.headline(),
                                             "changes": len(reading_report.changes)})
+
+    # Calculate execution duration AFTER the reading check so total_s >= checks_s.
+    duration_s = round(time.perf_counter() - turn_start_time, 3)
 
     # Close the reflection record now the answer is settled. Both the draft and
     # the delivered answer are kept: the difference between them is the only
@@ -832,13 +983,24 @@ def run_agent_turn(
     except Exception:  # noqa: BLE001
         logger.debug("Could not record usage.", exc_info=True)
 
-    _append_to_log({
+    # Reuse reflection's HTTP fetches when the final text didn't change.
+    if cached_facts_for == final_text and cached_network_facts is not None:
+        net_facts = cached_network_facts
+    else:
+        net_facts = _network_facts(turn_tool_results, final_text)
+    cim_ctx = cached_cim_ctx if cached_cim_ctx is not None else _cim_context(turn_tool_results)
+    tkey = _turn_key(user_message, conversation_id, attempt_number)
+
+    with _LOG_LOCK:
+        earlier_turns = [r for turn in _earlier_results.get(conversation_id, []) for r in turn]
+
+    record = {
         "turn": len(session_log) + 1,
         # The prompt this record belongs to. A consumer reading `session_log[-1]`
         # — the audit panel does — cannot otherwise tell a fresh record from a
         # stale one left behind when a turn aborted before logging, and would
         # then attribute one answer's evidence to a different question.
-        "turn_key": _turn_key(user_message, conversation_id, attempt_number),
+        "turn_key": tkey,
         "attempt_number": attempt_number,
         "conversation_id": conversation_id,
         # utcnow() is deprecated and naive; this keeps the identical wire format.
@@ -870,15 +1032,14 @@ def run_agent_turn(
         # results called them fabricated.
         "grid": _grid_facts(),
         # What the elements the answer names are (semantics), for the entity checks.
-        "network_facts": _network_facts(turn_tool_results, final_text),
+        "network_facts": net_facts,
         # The studies' links to the CIM layer, resolved: what the layer says about the elements they name.
-        **_cim_context(turn_tool_results),
+        **cim_ctx,
         "tool_calls": turn_tool_calls,
         "tool_call_count": len(turn_tool_calls),
         "tool_results": turn_tool_results,
         # The previous turns' results in this conversation (see `_earlier_results`), when there were any.
-        **({"earlier_results": earlier_turns} if (earlier_turns := [r for turn in _earlier_results.get(conversation_id, [])
-                                                         for r in turn]) else {}),
+        **({"earlier_results": earlier_turns} if earlier_turns else {}),
         "tool_error_count": tool_error_count,
         "model_calls": model_calls,
         "prompt_tokens": prompt_tokens,
@@ -896,11 +1057,50 @@ def run_agent_turn(
         # one (it investigated) or answered it as an analysis.
         **({"deep_research": {"requested": True, "investigated": any(
             c.get("name") in ("investigate", "test_prevention") for c in turn_tool_calls)}} if deep else {}),
-    })
+    }
+    _append_to_log(record)
+
+    if wants_reading and async_reading:
+        # Run the reading check in the background so the UI can display the
+        # streamed answer immediately and populate *What backs this answer* as
+        # soon as the re-runs finish.
+        grid_snapshot = _grid_facts()
+        rec_snapshot = {"user": user_message, "tool_calls": list(turn_tool_calls),
+                        "tool_results": list(turn_tool_results)}
+
+        def _bg_reading_check():
+            t0 = time.perf_counter()
+            try:
+                rep = _robustness.check(rec_snapshot, grid=grid_snapshot, dispatch=TOOL_DISPATCH)
+            except Exception:  # noqa: BLE001
+                logger.warning("Async reading check failed.", exc_info=True)
+                return None, ""
+            took = time.perf_counter() - t0
+            rnote = _robustness.note(rep)
+            if rep is not None:
+                rc_rec = rep.as_record()
+                with _LOG_LOCK:
+                    record["reading_check"] = rc_rec
+                    record["timing"]["checks_s"] = round(record["timing"]["checks_s"] + took, 3)
+                    if rnote and rnote not in record.get("assistant", ""):
+                        record["assistant"] = f"{record['assistant'].rstrip()}\n\n{rnote}"
+                log_event({
+                    "kind": "reading_check_update",
+                    "turn_key": tkey,
+                    "conversation_id": conversation_id,
+                    "reading_check": rc_rec,
+                    "reading_s": round(took, 3),
+                })
+            return rep, rnote
+
+        fut = _reading_pool().submit(_bg_reading_check)
+        with _LOG_LOCK:
+            _pending_reading_checks[tkey] = fut
 
     if turn_tool_results:
-        _earlier_results[conversation_id] = (_earlier_results.get(conversation_id, []) + [turn_tool_results])[
-            -EARLIER_TURNS:]
+        with _LOG_LOCK:
+            _earlier_results[conversation_id] = (_earlier_results.get(conversation_id, []) + [turn_tool_results])[
+                -EARLIER_TURNS:]
     return final_text, history
 
 
@@ -1041,13 +1241,17 @@ def _attach_call_args(tool_name: str, result, kwargs: dict) -> dict | None:
     else the answer card shows (the result's links to the CIM layer)."""
     if not isinstance(result, dict):
         return None
-    entries = _tools_module._last_tool_results
-    for i in range(len(entries) - 1, -1, -1):
-        name, recorded = entries[i]
-        if recorded is result:
-            copy = {**result, "_call_args": dict(kwargs)}
-            entries[i] = (name, copy)
-            return copy
+    copy: dict | None = None
+    with _tools_module._RESULTS_LOCK:
+        for entries in (_tools_module.current_results(), _tools_module._last_tool_results):
+            for i in range(len(entries) - 1, -1, -1):
+                name, recorded = entries[i]
+                if recorded is result:
+                    if copy is None:
+                        copy = {**result, "_call_args": dict(kwargs)}
+                    entries[i] = (name, copy)
+                    break
+    return copy
 
 
 _COMPACT_CHARS = 1500

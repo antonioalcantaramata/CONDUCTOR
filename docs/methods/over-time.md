@@ -179,8 +179,8 @@ the nine moments take about 20 seconds with four workers.
 | What | Where |
 | --- | --- |
 | Moments of a window, weights, gaps | `_window`, `_ticks_within`, `_weights`, `_gaps` in `backend/main_backend.py` |
-| Parallel moments and progress | `_run_moments`, `_study_workers`, `GET /api/progress/{id}` |
-| Holding an option | `POST /api/flexibility/hold` |
-| One plan | `POST /api/flexibility/plan` |
+| Parallel moments, progress, and cancellation | `_run_moments`, `_study_workers`, `GET /api/progress/{id}`, `POST /api/progress/{id}/cancel`, `POST /api/progress/cancel_active` (`backend/routers/settings.py`, `backend/state.py`) |
+| Holding an option | `POST /api/flexibility/hold` (`backend/routers/flexibility.py`) |
+| One plan | `POST /api/flexibility/plan` (`backend/routers/flexibility.py`) |
 | The cost of security over a window | `POST /api/flexibility/security_over_time` (`_security_moment`) |
 | Tool | `flexibility_over_time` (`study` = `hold`, `plan`, `security`) |

@@ -79,23 +79,14 @@ def test_render_charts_survives_empty_and_failing_renderers(monkeypatch):
         import sys
         sys.path.insert(0, "llm_agent")
         import streamlit as st
-        from agent import renderers, tool_registry
+        from agent import renderers
+        from ui import evidence_card
 
         def broken(result):
             raise ValueError("boom")
 
         renderers.RENDERER_MAP["run_rsa"] = broken
-        # A trimmed copy of app.render_charts' contract: the real function is
-        # exercised through the app tests; here only its guards matter.
-        src = open("llm_agent/app.py", encoding="utf-8").read()
-        start = src.index("_CHARTS_PER_ROW = ")
-        end = src.index("# Chart injection helper")
-        namespace = {"st": st, "RENDERER_MAP": renderers.RENDERER_MAP,
-                     "logging": __import__("logging"), "_tools_reg": tool_registry,
-                     "re": __import__("re"), "pd": __import__("pandas"),
-                     "json": __import__("json"), "_grid_context": __import__("agent.grid_context").grid_context}
-        exec(src[start:end].rsplit("# ----", 1)[0], namespace)
-        namespace["render_charts"]([
+        evidence_card.render_charts([
             ("compute_violation_attribution", {"violations": []}),
             ("run_rsa", {"timestamp": "t"}),
             # A status figure becomes a message, not an empty canvas.
@@ -152,17 +143,8 @@ class TestN1Table:
         def script():
             import sys
             sys.path.insert(0, "llm_agent")
-            import streamlit as st
-            from agent import renderers, tool_registry
-            src = open("llm_agent/app.py", encoding="utf-8").read()
-            start = src.index("_CHARTS_PER_ROW = ")
-            end = src.index("# Chart injection helper")
-            namespace = {"st": st, "RENDERER_MAP": renderers.RENDERER_MAP,
-                         "logging": __import__("logging"), "_tools_reg": tool_registry,
-                         "re": __import__("re"), "pd": __import__("pandas"),
-                     "json": __import__("json"), "_grid_context": __import__("agent.grid_context").grid_context}
-            exec(src[start:end].rsplit("# ----", 1)[0], namespace)
-            namespace["render_charts"]([("simulate_all_contingencies", {
+            from ui import evidence_card
+            evidence_card.render_charts([("simulate_all_contingencies", {
                 "timestamp": "2000-01-03 02:15:00", "total_outages_tested": 20,
                 "total_outages_causing_violations": 1, "system_n1_secure": False,
                 "thresholds_used": {"vm_lower_pu": 0.94, "vm_upper_pu": 1.06,
@@ -200,7 +182,7 @@ def test_any_failed_dispatch_is_shown_as_failed_with_its_reason():
 
 
 def test_scans_with_skipped_ticks_carry_a_warning():
-    src = (pathlib.Path(__file__).resolve().parents[1] / "llm_agent" / "app.py").read_text()
+    src = (pathlib.Path(__file__).resolve().parents[1] / "llm_agent" / "ui" / "evidence_card.py").read_text()
     ns: dict = {}
     exec(src[src.index("def _non_converged_note("):src.index("def _chart_caption(")], ns)
     note = ns["_non_converged_note"]
@@ -210,7 +192,7 @@ def test_scans_with_skipped_ticks_carry_a_warning():
 
 
 def _caption_functions():
-    src = (pathlib.Path(__file__).resolve().parents[1] / "llm_agent" / "app.py").read_text()
+    src = (pathlib.Path(__file__).resolve().parents[1] / "llm_agent" / "ui" / "evidence_card.py").read_text()
     ns: dict = {"_tools_reg": tool_registry}
     exec(src[src.index("def _non_default_pf("):src.index("def _table_of(")], ns)
     return ns["_chart_caption"], ns["_non_default_pf"]
@@ -243,7 +225,7 @@ def test_measured_reactive_demand_and_other_conditions_are_named():
 
 def _arg_functions():
     import json
-    src = (pathlib.Path(__file__).resolve().parents[1] / "llm_agent" / "app.py").read_text()
+    src = (pathlib.Path(__file__).resolve().parents[1] / "llm_agent" / "ui" / "evidence_card.py").read_text()
     ns: dict = {"json": json, "_tools_reg": tool_registry}
     exec(src[src.index("_ARG_SHOWN_ELSEWHERE = "):src.index("def _table_of(")], ns)
     return ns

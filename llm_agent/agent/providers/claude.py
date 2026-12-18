@@ -250,6 +250,49 @@ class AnthropicProvider:
 
         return self._to_model_response(response)
 
+    def stream_chat(
+        self,
+        messages: list[dict],
+        tools: list,
+        system: str,
+        on_event: Callable[[str, dict], None] | None = None,
+        on_text_chunk: Callable[[str], None] | None = None,
+    ) -> ModelResponse:
+        """Stream text tokens via Anthropic SDK `messages.stream`."""
+        if on_text_chunk is None:
+            return self.chat(messages, tools, system, on_event=on_event)
+        import anthropic
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "system": system,
+            "messages": self._to_anthropic_messages(messages),
+        }
+        if tools:
+            payload["tools"] = _anthropic_tools(tools)
+        payload["cache_control"] = {"type": "ephemeral"}
+        payload.update(self._thinking_payload())
+
+        try:
+            with self.client.messages.stream(**payload) as stream:
+                for text in stream.text_stream:
+                    if text:
+                        try:
+                            on_text_chunk(text)
+                        except Exception:  # noqa: BLE001
+                            pass
+                response = stream.get_final_message()
+        except anthropic.APIStatusError as exc:
+            raise RuntimeError(self._describe_error(exc)) from exc
+        except anthropic.APIConnectionError as exc:
+            raise RuntimeError(
+                "⚠️ **Could not reach the Anthropic API.**\n\n"
+                f"{exc}\n\nCheck the network connection and try again."
+            ) from exc
+
+        return self._to_model_response(response)
+
     @property
     def legacy_thinking(self) -> bool:
         """Whether this model predates adaptive thinking and `effort`."""

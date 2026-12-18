@@ -14,7 +14,17 @@ renders the matching charts.
 
 ```
 llm_agent/
-├── app.py                 ← Streamlit UI: sidebar operating point, chat, charts
+├── app.py                 ← Thin Streamlit entrypoint orchestrating `ui/`
+├── ui/                    ← Modular Streamlit UI package
+│   ├── theme.py           ←   brand marks, provider labels, global CSS
+│   ├── state.py           ←   session state, per-rerun memoisation, cleanup helpers
+│   ├── onboarding.py      ←   launch screen, provider setup/settings, native st.dialog upload modals
+│   ├── sidebar.py         ←   operating point, proposals, settings, example queries
+│   ├── evidence_card.py   ←   chart rendering, HTML report builders, staleness & evidence cards
+│   ├── advisor_panel.py   ←   export/context menus, advisor suggestions & discussions
+│   ├── system_tab.py      ←   network map, proposal diff, CIM layer, semantics, unit models
+│   ├── data_tab.py        ←   measurements/forecasts viewer, data quality, synthetic generator
+│   └── chat_tab.py        ←   conversation view, Deep Research progress, chat input & Stop button
 ├── launch_ui.py           ← launch screen: tiers, model picker, info cards, preset settings
 ├── provider_catalog.yaml  ← every LLM option: tier, limits (with sources), links, data notes
 ├── agent/
@@ -24,20 +34,24 @@ llm_agent/
 │   ├── smoke_test.py      ← opt-in "Test tool calling"
 │   ├── discovery/         ← live model lists: OpenRouter (filtered), NVIDIA (allowlist), cache
 │   ├── config.py          ← env vars + live grid-constants fetch
-│   ├── loop.py            ← the agentic turn loop, provider-agnostic
+│   ├── loop.py            ← agentic turn loop (parallel read-only tools, streaming, cancellation)
 │   ├── providers/         ← pluggable LLM backends
 │   │   ├── base.py        ←   neutral message format + LLMProvider protocol
-│   │   ├── gemini.py      ←   Google Generative AI
-│   │   ├── openai.py      ←   OpenAI + OpenAI-compatible endpoints
-│   │   ├── openai_compat.py ← OpenRouter, NVIDIA Build, DeepSeek presets (chat completions)
+│   │   ├── gemini.py      ←   Google Generative AI (lazy `to_gemini_tools` adapter)
+│   │   ├── openai.py      ←   OpenAI (Responses + Chat Completions) + SSE streaming
+│   │   ├── claude.py      ←   Anthropic Claude + SSE streaming & prompt caching
+│   │   ├── openai_compat.py ← OpenRouter, NVIDIA Build, DeepSeek presets
 │   │   ├── ollama.py      ←   local models, preflight + context guard
-│   │   └── schema.py      ←   tool schemas → JSON Schema for non-Gemini backends
+│   │   └── schema.py      ←   neutral JSON Schema tool containers + Pydantic extractor
 │   ├── hardware.py        ← RAM/platform detection for local-model sizing advice
-│   ├── tools.py           ← Python functions that call the backend over HTTP
-│   ├── tool_schemas.py    ← function declarations (TOOLS) — what the model may send
-│   ├── tool_registry.py   ← one row per tool: label, docs section, effect, shared arguments
-│   ├── renderers.py       ← Plotly renderers, keyed by tool name (RENDERER_MAP)
+│   ├── tools.py           ← HTTP wrappers (persistent pool, progress polling, cancellation)
+│   ├── tool_schemas.py    ← neutral JSON Schema declarations derived from `backend/schemas.py`
+│   ├── tool_registry.py   ← one row per tool + `@register_tool`: label, docs, effect, shared args
+│   ├── turn_analysis.py   ← unified single-pass `TurnAnalysisContext` + typed `Finding` hierarchy
+│   ├── renderers/         ← modular Plotly chart builders, keyed by tool name (`RENDERER_MAP`)
+│   │   ├── theme.py, rsa.py, opf.py, timeseries.py, probabilistic.py, investigation.py, network.py
 │   ├── system_prompt.py   ← system instruction, built from live grid constants
+│   ├── conversations.py   ← persistent multi-conversation store (`conversations/`) & async title suggester
 │   ├── recommender.py     ← the advisor: suggestions and side discussions, no tools
 │   ├── timeline.py        ← operating point: measured / forecast / compare (and at what time), or nominal
 │   ├── data_view.py       ← Data tab: the loaded series, forecast against measured
@@ -158,8 +172,8 @@ level is set and the base URL is OpenAI's own.
    `("run_rsa", result_dict)` to the module-level `_last_tool_results`.
 2. **Response** — the model reads the JSON result, reasons over it, and writes a
    text summary (the LLM never describes charts in prose).
-3. **Charts** — after the text renders, `app.py` walks `_last_tool_results`,
-   looks up each tool's renderer in `renderers.py`'s `RENDERER_MAP`, and draws
+3. **Charts** — after the text renders, `ui/evidence_card.py` walks `_last_tool_results`,
+   looks up each tool's renderer in `agent/renderers`'s `RENDERER_MAP`, and draws
    the Plotly figures. `_last_tool_results` is cleared at the start of each turn.
 
 Steps 1 and 2 are separate requests, and **each one carries the whole system
@@ -315,16 +329,22 @@ def run_rsa(load_scaling_factor: float = 1.0, **kwargs) -> dict:
 To add a **new** tool:
 
 1. **`agent/tools.py`** — add a function (accept `**kwargs`, post to the backend,
-   record the result, return `{"error": ...}` on failure).
-2. **`agent/tool_schemas.py`** — add a `genai.types.FunctionDeclaration` (every
-   parameter needs a description with units/range/default) and append it to `TOOLS`.
-3. **`agent/tool_registry.py`** — add its row: the label operators see, its
-   documentation section, its effect (reads only, changes settings, changes a
+   record the result, return `{"error": ...}` on failure). Optionally decorate with
+   `@register_tool("...")` from `agent/tool_registry.py`.
+2. **`agent/tool_registry.py`** — add its row in `REGISTRY`: the label operators see,
+   its documentation section, its effect (reads only, changes settings, changes a
    proposal, moves the clock) and the shared arguments it takes (`data_source`,
    `timestamp`, `network`, `load_pf`). The schema's shared arguments, the UI
    labels, call deduplication and the docs reference all read this row.
-4. **`agent/renderers.py`** — add a renderer returning a `go.Figure` (or list);
-   map the tool name in `RENDERER_MAP`. Handle empty data gracefully.
+3. **`agent/tool_schemas.py`** — add a neutral `_declare(...)` entry (referencing
+   its Pydantic model in `backend/schemas.py` when backed by an endpoint, so
+   parameter types and `Literal` enums stay in sync automatically; no
+   `google.genai` types needed). `TOOL_DISPATCH` is wired automatically from
+   `REGISTRY` + `tools.py`.
+4. **`agent/renderers/`** — add a renderer returning a `go.Figure` (or list) in
+   the matching domain submodule (`rsa.py`, `opf.py`, `timeseries.py`,
+   `probabilistic.py`, `investigation.py`, `network.py`) and register it in
+   `RENDERER_MAP` in `agent/renderers/__init__.py`. Handle empty data gracefully.
 5. **`agent/system_prompt.py`** *(optional)* — add a behavioral rule if the
    tool's trigger isn't obvious from its name/description.
 6. Run `python scripts/generate_docs_reference.py`. `tests/test_tool_registry.py`

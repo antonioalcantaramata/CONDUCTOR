@@ -205,12 +205,19 @@ def _check_ranges(kwargs: dict) -> Iterable[Issue]:
                         f"({', '.join(sorted(_ENUMS[field]))}).")
 
 
+_OPTION_BLANK_VALUES = frozenset({"", "none", "null", "base", "default", "schedule"})
+
+
 def without_form_blanks(kwargs: dict) -> dict:
-    """The arguments without the counts a model that fills every field sends
-    as 0 for those it leaves out: 0 is never a count (observed live:
-    `step_size=0` refused a comparison that asked for no window at all)."""
-    return {k: v for k, v in kwargs.items()
-            if not (k in _POSITIVE_INT and not isinstance(v, bool) and isinstance(v, (int, float)) and v == 0)}
+    """The arguments without placeholder values a model that fills every field
+    sends for optional parameters it meant to leave out: 0 for positive-integer
+    counts (observed live: `step_size=0`), or ''/'base'/'none'/'default'/'schedule'
+    for `option` (observed live: `run_rsa(option='base')` on /v1/responses)."""
+    return {
+        k: v for k, v in kwargs.items()
+        if not (k in _POSITIVE_INT and not isinstance(v, bool) and isinstance(v, (int, float)) and v == 0)
+        and not (k == "option" and isinstance(v, str) and v.strip().lower() in _OPTION_BLANK_VALUES)
+    }
 
 
 def _check_pairs(kwargs: dict) -> Iterable[Issue]:

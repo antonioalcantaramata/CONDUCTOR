@@ -29,10 +29,11 @@ Pure functions of a pandapower network: no app state, no HTTP.
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import re
-import uuid
+import threading
 
 import pandas as pd
 
@@ -345,12 +346,15 @@ def substations(net, cim=None) -> tuple[dict, str]:
 # Switches, feeders and substations as CIM has them
 # ---------------------------------------------------------------------------
 
-# pandapower's switch types as the CIM Switch subclasses they are.
-_SWITCH_CLASS = {"CB": "Breaker", "LBS": "LoadBreakSwitch", "LS": "LoadBreakSwitch", "DS": "Disconnector"}
+try:
+    from backend import cim_utils as _cu
+except ImportError:
+    import cim_utils as _cu
+
+# pandapower's switch types as the CIM Switch subclasses they are (single source of truth in cim_utils).
+_SWITCH_CLASS = _cu.SWITCH_CLASS
 # CIM's Switch subclasses (IEC 61970-301), as a CIM import's `origin_class` names them.
-_CIM_SWITCHES = frozenset({"Switch", "Breaker", "Disconnector", "LoadBreakSwitch", "Fuse", "Jumper",
-                           "GroundDisconnector", "Recloser", "Sectionaliser", "ProtectedSwitch",
-                           "DisconnectingCircuitBreaker", "Cut"})
+_CIM_SWITCHES = frozenset(_cu.SWITCH_CLASSES)
 _FEEDER_RULE = ("inferred from the topology as switched now: the first line after the last transformer on the "
                 "route from the external grid; only where the voltage level is radial")
 
@@ -565,14 +569,14 @@ def value_provenance(net, rows, *, dataset: str = "measurements", moment: str | 
 # Identifiers (CIM mRID)
 # ---------------------------------------------------------------------------
 
-_MRID_NS = uuid.UUID("6f1c2a3e-1d7b-5c4e-9a8f-0c0d0c7a0b11")      # CONDUCTOR's namespace for derived mRIDs
+_MRID_NS = _cu.MRID_NS
 
 
 def mrid(network_id: str, kind: str, key) -> str:
     """A stable identifier for an element: derived from the network's identity,
     the element's kind and its key as loaded — the same across renames and
     restarts, different between networks."""
-    return str(uuid.uuid5(_MRID_NS, f"{network_id}|{kind}|{key}"))
+    return _cu.derived_mrid(network_id, kind, key)
 
 
 def row_mrids(net, table: str, network_id: str) -> dict[int, str]:
@@ -1016,6 +1020,109 @@ _SOLVED_STATE = frozenset({"SvVoltage", "SvPowerFlow", "SvInjection", "SvShuntCo
                            "SvStatus", "SvSwitch"})
 
 
+_STRUCT_CACHE: collections.OrderedDict = collections.OrderedDict()
+_STRUCT_CACHE_LOCK = threading.Lock()
+_STRUCT_CACHE_MAX = 16
+
+
+def _norm_col(df: pd.DataFrame, col: str) -> tuple:
+    if col not in df.columns or not len(df):
+        return ()
+    return tuple(None if pd.isna(v) else v for v in df[col].tolist())
+
+
+def _structural_key(net, declared, profile, declared_loads, profile_loads, normal_open, network_id, cim):
+    """Exact structural fingerprint of `net` + declarations (excluding operating-point
+    load p_mw and value provenance) so `semantics.build` can reuse structural facts,
+    substations, feeders, NetworkX topology, and `model_coverage` across ticks/calls."""
+    table_sigs = []
+    specs = (
+        ("bus", ("name", "loaded_name", "vn_kv", "in_service", "origin_id", "origin_class",
+                 "Substation_id", "substation", "Busbar_id", "Busbar_name", "proposed")),
+        ("line", ("name", "loaded_name", "from_bus", "to_bus", "in_service", "max_i_ka", "origin_id", "proposed")),
+        ("trafo", ("name", "loaded_name", "hv_bus", "lv_bus", "in_service", "sn_mva", "origin_id", "proposed")),
+        ("gen", ("name", "loaded_name", "loaded_unit", "loaded_table", "loaded_index", "bus", "type",
+                 "in_service", "max_p_mw", "vm_pu", "min_q_mvar", "max_q_mvar", "origin_id", "proposed")),
+        ("sgen", ("name", "loaded_name", "loaded_unit", "loaded_table", "loaded_index", "bus", "type",
+                  "in_service", "max_p_mw", "min_q_mvar", "max_q_mvar", "origin_id", "proposed")),
+        ("storage", ("name", "bus", "in_service", "origin_id", "proposed")),
+        ("load", ("name", "loaded_name", "bus", "type", "in_service", "origin_id", "proposed")),
+        ("shunt", ("name", "bus", "q_mvar", "step", "in_service", "origin_id", "origin_class")),
+        ("switch", ("name", "bus", "element", "et", "type", "closed", "origin_class", "origin_id")),
+        ("ext_grid", ("name", "bus", "in_service", "origin_id")),
+    )
+    for t, cols in specs:
+        df = net[t] if t in net and isinstance(net[t], pd.DataFrame) else None
+        if df is None or not len(df):
+            table_sigs.append((t, 0))
+            continue
+        table_sigs.append((t, len(df), tuple(int(i) for i in df.index),
+                           tuple(_norm_col(df, c) for c in cols)))
+    other_sigs = []
+    for t in sorted(_OTHER_CLASS):
+        df = net[t] if t in net and isinstance(net[t], pd.DataFrame) else None
+        if df is not None and len(df):
+            other_sigs.append((t, tuple(int(i) for i in df.index),
+                               _norm_col(df, "name"), _norm_col(df, "in_service"),
+                               _norm_col(df, "origin_id"), _norm_col(df, "origin_class")))
+    return (
+        id(net),
+        str(network_id),
+        id(cim) if cim is not None else 0,
+        tuple(sorted((declared or {}).items())),
+        tuple(sorted((profile or {}).items())),
+        tuple(sorted((declared_loads or {}).items())),
+        tuple(sorted((profile_loads or {}).items())),
+        tuple(sorted((normal_open or {}).items())) if normal_open is not None else None,
+        tuple(table_sigs),
+        tuple(other_sigs),
+    )
+
+
+def _apply_operating_point(base_layer: dict, net, provenance: dict | None) -> dict:
+    """Attach fresh operating-point load p_mw, feeder load totals, and value provenance
+    onto a cached structural semantics layer without mutating the cache."""
+    load_df = net.load
+    loads = []
+    p_by_idx: dict[int, float] = {}
+    prov_loads = (provenance or {}).get("loads") or {}
+    for d in base_layer["loads"]:
+        idx = d["index"]
+        p_val = round(float(load_df.at[idx, "p_mw"]), 3) if idx in load_df.index else d["p_mw"]
+        p_by_idx[idx] = p_val
+        nd = dict(d)
+        nd["p_mw"] = p_val
+        if provenance:
+            nd["values"] = prov_loads.get(str(idx))
+        loads.append(nd)
+
+    prov_units = (provenance or {}).get("units") or {}
+    if provenance:
+        units = [{**u, "values": prov_units.get(f"{u['element_type']}:{u['index']}")} for u in base_layer["units"]]
+    else:
+        units = [dict(u) for u in base_layer["units"]]
+
+    containers = dict(base_layer["containers"])
+    if containers.get("feeders"):
+        on_feeder = {b["index"]: b["feeder"]["value"] for b in base_layer["buses"] if b.get("feeder", {}).get("value")}
+        feeder_mw: dict[str, float] = {}
+        for d in loads:
+            f = on_feeder.get(d["bus_index"])
+            if f:
+                feeder_mw[f] = round(feeder_mw.get(f, 0.0) + d["p_mw"], 3)
+        containers["feeders"] = [{**f, "load_mw": feeder_mw.get(f["name"], 0.0)} for f in containers["feeders"]]
+
+    out = dict(base_layer)
+    out["loads"] = loads
+    out["units"] = units
+    out["containers"] = containers
+    if provenance:
+        out["provenance"] = provenance.get("context")
+    else:
+        out.pop("provenance", None)
+    return out
+
+
 def build(net, declared: dict | None = None, profile: dict | None = None,
           declared_loads: dict | None = None, profile_loads: dict | None = None,
           normal_open: dict | None = None, provenance: dict | None = None, network_id: str = "local",
@@ -1031,6 +1138,25 @@ def build(net, declared: dict | None = None, profile: dict | None = None,
     `cim`: the CIM model as loaded (cim_model.CimModel) when the network came
     as CIM: what it states is read from it first — names, voltage levels, bays,
     busbar sections, limits, controls, and the equipment pandapower did not keep."""
+    skey = _structural_key(net, declared, profile, declared_loads, profile_loads, normal_open, network_id, cim)
+    with _STRUCT_CACHE_LOCK:
+        cached = _STRUCT_CACHE.get(skey)
+        if cached is not None:
+            _STRUCT_CACHE.move_to_end(skey)
+    if cached is not None:
+        return _apply_operating_point(cached, net, provenance)
+    base_layer = _build_structural(net, declared, profile, declared_loads, profile_loads, normal_open, network_id, cim)
+    with _STRUCT_CACHE_LOCK:
+        _STRUCT_CACHE[skey] = base_layer
+        while len(_STRUCT_CACHE) > _STRUCT_CACHE_MAX:
+            _STRUCT_CACHE.popitem(last=False)
+    return _apply_operating_point(base_layer, net, provenance)
+
+
+def _build_structural(net, declared: dict | None = None, profile: dict | None = None,
+                      declared_loads: dict | None = None, profile_loads: dict | None = None,
+                      normal_open: dict | None = None, network_id: str = "local",
+                      cim=None) -> dict:
     per_unit = per_unit_case(net)
     subs, sub_basis = substations(net, cim)
     model_named = bool(_model_substation_names(net, cim))
@@ -1205,11 +1331,6 @@ def build(net, declared: dict | None = None, profile: dict | None = None,
             name, why_not = feeder[b["index"]]
             b["feeder"] = fact(name, INFERRED, _FEEDER_RULE if name else f"no feeder: {why_not}")
     switches = _switch_entries(net, names, bus_by_index, feeder, normal_open)
-    if provenance:
-        for u in units:
-            u["values"] = provenance.get("units", {}).get(f"{u['element_type']}:{u['index']}")
-        for d in loads:
-            d["values"] = provenance.get("loads", {}).get(str(d["index"]))
     for b in buses:
         b["mrid"] = _row_mrid(net, "bus", b["index"], network_id)
     for b in branches:
@@ -1248,8 +1369,7 @@ def build(net, declared: dict | None = None, profile: dict | None = None,
              **({"unresolved_branches": unresolved} if unresolved else {}),
              "containers": _containers(buses, units, loads, switches, sub_basis, sub_why, branches, network_id,
                                        sub_mrid=sub_mrid, cim=cim),
-             "mrid_basis": _mrid_basis(net, "bus"),
-             **({"provenance": provenance.get("context")} if provenance else {})}
+             "mrid_basis": _mrid_basis(net, "bus")}
     if cim is not None:
         layer["cim_model"] = {**cim.summary(), "coverage": model_coverage(net, cim, layer)}
     return layer
@@ -1766,10 +1886,45 @@ def compact(semantics: dict) -> dict:
 # Around an element: what it is connected to, in one answer
 # ---------------------------------------------------------------------------
 
+_GRAPH_CACHE: collections.OrderedDict = collections.OrderedDict()
+_GRAPH_CACHE_LOCK = threading.Lock()
+_GRAPH_CACHE_MAX = 16
+
+
+def _topology_key(net) -> tuple:
+    """Exact topology signature (in-service buses/branches and switch states) for caching `_graph(net)`."""
+    parts = [id(net)]
+    for t, cols in (
+        ("bus", ("in_service",)),
+        ("line", ("from_bus", "to_bus", "in_service")),
+        ("trafo", ("hv_bus", "lv_bus", "in_service")),
+        ("trafo3w", ("hv_bus", "mv_bus", "lv_bus", "in_service")),
+        ("impedance", ("from_bus", "to_bus", "in_service")),
+        ("switch", ("bus", "element", "et", "closed")),
+    ):
+        df = net[t] if t in net and isinstance(net[t], pd.DataFrame) else None
+        if df is None or not len(df):
+            parts.append((t, 0))
+        else:
+            parts.append((t, tuple(int(i) for i in df.index), tuple(_norm_col(df, c) for c in cols)))
+    return tuple(parts)
+
+
 def _graph(net):
-    """The network as connected now: in-service elements, open switches open."""
+    """The network as connected now: in-service elements, open switches open (cached per topology)."""
+    key = _topology_key(net)
+    with _GRAPH_CACHE_LOCK:
+        hit = _GRAPH_CACHE.get(key)
+        if hit is not None:
+            _GRAPH_CACHE.move_to_end(key)
+            return hit
     import pandapower.topology as top
-    return top.create_nxgraph(net, respect_switches=True, include_out_of_service=False, multi=True)
+    g = top.create_nxgraph(net, respect_switches=True, include_out_of_service=False, multi=True)
+    with _GRAPH_CACHE_LOCK:
+        _GRAPH_CACHE[key] = g
+        while len(_GRAPH_CACHE) > _GRAPH_CACHE_MAX:
+            _GRAPH_CACHE.popitem(last=False)
+    return g
 
 
 def _edge_name(net, names: dict, key) -> str:

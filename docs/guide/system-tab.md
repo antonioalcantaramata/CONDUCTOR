@@ -1,15 +1,15 @@
 # The System tab
 
 The System tab shows the loaded network and everything CONDUCTOR assumes about
-it. At the top: the network's name and size, and a strip of **assumption chips**
-(load power factor, generators, costs, CIM layer, nominal point). A chip is
-highlighted when the assumption differs from the default; clicking it opens the
-assumptions. The **CIM layer** chip counts the facts you declared and the units
-whose energy source the network does not state (they are not treated as wind or
-solar until you declare them); it opens the CIM layer view.
+it. At the top: a single header line with the network's name, size, and voltage
+level on the left, and an **Assumptions** popover on the right (highlighted with
+the count of active changes whenever anything differs from the defaults). Open
+**Assumptions** to inspect load power factor, generator models, costs, CIM layer
+status, and nominal point — clicking any row jumps directly to its tab or
+toggles the nominal point.
 
-Four views: **🗺️ Network map**, **🧭 CIM layer**, **⚙️ Model assumptions** and
-**🏷️ Names**.
+Four views: **Network map**, **CIM layer**, **Model assumptions** and
+**Names**.
 
 ## Network map
 
@@ -35,28 +35,35 @@ CONDUCTOR knows it: **stated** by the network, read from a **name**,
 **inferred** from the topology, or **unknown**. The agent answers from these
 facts, the studies use them, and every answer is checked against them.
 
-- **Edit** on a unit or a load sets what the network does not say (*Set what
-  it is* → **Apply**); **Forget** goes back to what the network says.
-- **Look around an element**: where it sits, how it is supplied, and what
-  would lose supply without it.
-- **Export as CIM…**: the whole layer as CIM RDF/XML or JSON-LD.
+- **Tabs** below the headline KPI cards: **Overview** (sunburst + legend and
+  external grid), **Look around** (where an element sits, how it is supplied,
+  and what would lose supply without it), and one tab per element table
+  (**Units**, **Loads**, **Lines**, **Buses**, …).
+- **Edit** (pencil icon on hover) on a unit or a load sets what the network
+  does not say (*Set what it is* → **Apply**); **Forget** goes back to what the
+  network says.
+- **Export** popover (top right): **Prepare CIM export…** writes the whole
+  layer as CIM RDF/XML, JSON-LD, and a CGMES package; **As CGMES** checks
+  round-trip power-flow equivalence; and **A proposal as a CIM difference**
+  shows what a proposal adds, removes or changes in the layer as an IEC
+  61970-552 difference model.
 - **Possible data issues**: what in the network's own data looks inconsistent —
   a unit named "Solar Farm North" that the network types a CHP unit, a line
   joining two voltage levels, a transformer rated for another voltage, a load
   drawing negative power, loads cut off, a switch away from its normal state.
   Shown open when something is to check; the agent sees the same.
-- **A proposal as a CIM difference**: what a proposal adds, removes or changes in
-  the layer, and the file — a CIM difference model (IEC 61970-552, as CGMES
-  exchanges changes) that turns the base's export into the proposal's.
 
 See [What the network is](what-the-network-is.md) for what each part shows.
 
 ## Model assumptions
 
-What every study assumes beyond the data. Changes apply from the next study on;
-nothing has to be regenerated. CONDUCTOR can read and change all of these when
-you ask. Earlier answers are not recomputed; they are marked when computed under
-other settings (see [Reading an answer](reading-an-answer.md#answers-computed-under-other-settings)).
+What every study assumes beyond the data, organised into three tabs:
+**Generators**, **Costs**, and **Load power factor** (click **Column guide**
+inside *Generators* for a compact field reference). Changes apply from the next
+study on; nothing has to be regenerated. CONDUCTOR can read and change all of
+these when you ask. Earlier answers are not recomputed; they are marked when
+computed under other settings (see
+[Reading an answer](reading-an-answer.md#answers-computed-under-other-settings)).
 
 ### Generators
 

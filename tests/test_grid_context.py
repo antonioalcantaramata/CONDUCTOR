@@ -453,31 +453,23 @@ BUS14_CTX = {"name": "Bus 14", "kind": "bus", "kv": {"value": 20.0, "basis": "st
 
 
 def _report_functions(resolved):
-    """app.py's own report builder (the chart helpers, `_report_charts_html`, `_where_html`), with the layer's
+    """evidence_card's report builder (`_report_charts_html`, `_where_html`), with the layer's
     reading replaced by `resolved`."""
-    import ast
-    import html
-    import json
     import pathlib
-
     import sys
-
-    import pandas as pd
     sys.path.insert(0, str(pathlib.Path("llm_agent").resolve()))
-    from agent import renderers, tool_registry
-    from agent import report as report_module
-    src = pathlib.Path("llm_agent/app.py").read_text(encoding="utf-8")
-    ns = {"RENDERER_MAP": renderers.RENDERER_MAP, "logging": __import__("logging"), "_tools_reg": tool_registry,
-          "re": __import__("re"), "pd": pd, "json": json, "html": html, "_grid_context": gc, "_report": report_module,
-          "st": __import__("streamlit")}
-    start, end = src.index("_CHARTS_PER_ROW = "), src.index("# Chart injection helper")
-    exec(src[start:end].rsplit("# ----", 1)[0], ns)
-    tree = ast.parse(src)
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in ("_report_charts_html", "_where_html"):
-            exec(ast.get_source_segment(src, node), ns)
-    ns["_resolve_links"] = lambda links_json: resolved
-    return ns
+    from ui import evidence_card as ec
+    orig = ec._resolve_links
+    ec._resolve_links = lambda links_json: resolved
+
+    def _wrapped(tool_results):
+        try:
+            return ec._report_charts_html(tool_results)
+        finally:
+            ec._resolve_links = orig
+
+    return {"_report_charts_html": lambda tr: (setattr(ec, "_resolve_links", lambda _: resolved) or ec._report_charts_html(tr)),
+            "_where_html": ec._where_html}
 
 
 def test_the_report_carries_the_where_table_with_and_without_charts():

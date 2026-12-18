@@ -370,6 +370,17 @@ class GridConstants(NamedTuple):
 
 # Status of the most recent fetch, so the UI can warn without re-querying.
 _last_fetch: GridConstants | None = None
+_ORIG_HTTPX_GET = httpx.get
+_CONFIG_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _config_http_client() -> httpx.Client:
+    global _CONFIG_HTTP_CLIENT
+    if _CONFIG_HTTP_CLIENT is None or _CONFIG_HTTP_CLIENT.is_closed:
+        _CONFIG_HTTP_CLIENT = httpx.Client(
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+        )
+    return _CONFIG_HTTP_CLIENT
 
 
 def fetch_grid_constants() -> GridConstants:
@@ -386,9 +397,14 @@ def fetch_grid_constants() -> GridConstants:
     global _last_fetch
 
     try:
-        resp = httpx.get(
-            f"{BASE_URL}/api/grid_constants", timeout=GRID_CONSTANTS_TIMEOUT
-        )
+        if httpx.get is _ORIG_HTTPX_GET:
+            resp = _config_http_client().get(
+                f"{BASE_URL}/api/grid_constants", timeout=GRID_CONSTANTS_TIMEOUT
+            )
+        else:
+            resp = httpx.get(
+                f"{BASE_URL}/api/grid_constants", timeout=GRID_CONSTANTS_TIMEOUT
+            )
         if resp.status_code == 200:
             _last_fetch = GridConstants(values=resp.json(), live=True)
             return _last_fetch

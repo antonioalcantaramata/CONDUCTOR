@@ -16,6 +16,7 @@ import contextvars
 import difflib
 import json
 import re
+import threading
 import httpx
 from .config import BASE_URL, HTTP_TIMEOUT, ontology_enabled
 from .investigation_record import REQUESTS_FILE as TOOL_REQUESTS_FILE
@@ -23,9 +24,91 @@ from .investigation_record import REQUESTS_FILE as TOOL_REQUESTS_FILE
 # ---------------------------------------------------------------------------
 # Shared state — cleared by loop.py at the start of every agent turn.
 # Streamlit reads this list to decide which charts to render.
+# Multi-session isolation: when a turn runs inside `capture_results()`, writes
+# go to the turn's ContextVar buffer (and mirror into `_last_tool_results` for
+# backward-compatible single-session callers and tests).
 # ---------------------------------------------------------------------------
 _last_tool_results: list[tuple[str, dict]] = []
+_TURN_RESULTS: contextvars.ContextVar[list[tuple[str, dict]] | None] = contextvars.ContextVar(
+    "turn_results", default=None
+)
+_TURN_MIRROR: contextvars.ContextVar[bool] = contextvars.ContextVar("turn_mirror", default=True)
+_RESULTS_LOCK = threading.Lock()
+_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "turn_cancel_event", default=None
+)
+_ACTIVE_JOBS: set[str] = set()
+_ACTIVE_JOBS_LOCK = threading.Lock()
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+class TurnCancelledError(RuntimeError):
+    """Raised when the operator cancels an in-flight study or agent turn."""
+
+
+@contextlib.contextmanager
+def with_cancel_event(event: threading.Event | None):
+    """Bind a cooperative cancellation `threading.Event` to the current turn."""
+    token = _CANCEL_EVENT.set(event)
+    try:
+        yield event
+    finally:
+        _CANCEL_EVENT.reset(token)
+
+
+def is_cancelled() -> bool:
+    ev = _CANCEL_EVENT.get()
+    return bool(ev is not None and ev.is_set())
+
+
+def cancel_active_studies(job_ids: list[str] | None = None) -> dict:
+    """Tell the backend to cancel active long-running studies immediately."""
+    with _ACTIVE_JOBS_LOCK:
+        targets = list(job_ids) if job_ids is not None else list(_ACTIVE_JOBS)
+    cancelled = 0
+    try:
+        client = _get_http_pool() if httpx.Client is _ORIG_HTTPX_CLIENT else None
+        if targets:
+            for job in targets:
+                url = f"{BASE_URL}/api/progress/{job}/cancel"
+                if client is not None:
+                    r = client.post(url, timeout=3.0)
+                else:
+                    with httpx.Client(timeout=3.0) as c:
+                        r = c.post(url)
+                if r.status_code < 400:
+                    cancelled += 1
+        # Also sweep any un-tracked active study on the backend (e.g. Monte Carlo / N-1 sweep).
+        url = f"{BASE_URL}/api/progress/cancel_active"
+        if client is not None:
+            r = client.post(url, timeout=3.0)
+        else:
+            with httpx.Client(timeout=3.0) as c:
+                r = c.post(url)
+        if r.status_code < 400:
+            data = r.json()
+            return {"ok": True, "cancelled": max(cancelled, int(data.get("cancelled") or 0))}
+    except Exception:  # noqa: BLE001 — cancellation best-effort must never crash the UI
+        pass
+    return {"ok": False, "cancelled": cancelled}
+
+# Persistent HTTP pool for backend calls (HTTP/1.1 keep-alive).
+# Keep a reference to the original httpx.Client class so unit tests that
+# monkeypatch `tools.httpx.Client` still intercept requests seamlessly.
+_ORIG_HTTPX_CLIENT = httpx.Client
+_HTTP_POOL_LOCK = threading.Lock()
+_HTTP_POOL: httpx.Client | None = None
+
+
+def _get_http_pool() -> httpx.Client:
+    global _HTTP_POOL
+    if _HTTP_POOL is None or _HTTP_POOL.is_closed:
+        with _HTTP_POOL_LOCK:
+            if _HTTP_POOL is None or _HTTP_POOL.is_closed:
+                _HTTP_POOL = _ORIG_HTTPX_CLIENT(
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                )
+    return _HTTP_POOL
 
 
 def _unsupported_kwargs_result(tool_name: str, kwargs: dict, supported_extra: set[str]) -> dict | None:
@@ -109,33 +192,58 @@ def _post_following(endpoint: str, body: dict, what: str) -> dict:
     /api/progress/{id}) and pass it on: "3 of 9 moments done (19:00)"."""
     import uuid
     from concurrent.futures import ThreadPoolExecutor
+    if is_cancelled():
+        raise TurnCancelledError("Study cancelled by operator.")
     job = uuid.uuid4().hex
-    with ThreadPoolExecutor(1) as pool:
-        # In this thread's context: `unrecorded` must hold in the worker too.
-        future = pool.submit(contextvars.copy_context().run, _post, endpoint, {**body, "progress_id": job})
-        said = None
-        while True:
-            try:
-                return future.result(timeout=_PROGRESS_POLL_S)
-            except TimeoutError:
-                pass
-            try:
-                with httpx.Client(timeout=5.0) as client:
-                    seen = client.get(f"{BASE_URL}/api/progress/{job}").json()
-            except Exception:  # noqa: BLE001 — the study goes on; only its progress is unknown
-                continue
-            if not seen.get("known") or not seen.get("total"):
-                continue
-            text = f"{seen.get('done', 0)} of {seen['total']} {what} done"
-            if seen.get("workers", 1) > 1:
-                text += f" · {seen['workers']} in parallel"
-            if seen.get("done"):
-                elapsed = float(seen.get("elapsed_s") or 0)
-                left = elapsed / seen["done"] * (seen["total"] - seen["done"])
-                text += f" · about {max(1, round(left))} s left" if seen["done"] < seen["total"] else ""
-            if text != said:
-                said = text
-                _say_progress(text)
+    with _ACTIVE_JOBS_LOCK:
+        _ACTIVE_JOBS.add(job)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            # In this thread's context: `unrecorded` must hold in the worker too.
+            future = pool.submit(contextvars.copy_context().run, _post, endpoint, {**body, "progress_id": job})
+            said = None
+            import time as _time
+            next_poll = _time.monotonic() + _PROGRESS_POLL_S
+            while True:
+                if is_cancelled():
+                    cancel_active_studies([job])
+                    future.cancel()
+                    raise TurnCancelledError("Study cancelled by operator.")
+                wait_slice = min(0.2, max(0.02, _PROGRESS_POLL_S))
+                try:
+                    return future.result(timeout=wait_slice)
+                except TimeoutError:
+                    pass
+                if is_cancelled():
+                    cancel_active_studies([job])
+                    future.cancel()
+                    raise TurnCancelledError("Study cancelled by operator.")
+                if _time.monotonic() < next_poll:
+                    continue
+                next_poll = _time.monotonic() + _PROGRESS_POLL_S
+                try:
+                    if httpx.Client is _ORIG_HTTPX_CLIENT:
+                        seen = _get_http_pool().get(f"{BASE_URL}/api/progress/{job}", timeout=5.0).json()
+                    else:
+                        with httpx.Client(timeout=5.0) as client:
+                            seen = client.get(f"{BASE_URL}/api/progress/{job}").json()
+                except Exception:  # noqa: BLE001 — the study goes on; only its progress is unknown
+                    continue
+                if not seen.get("known") or not seen.get("total"):
+                    continue
+                text = f"{seen.get('done', 0)} of {seen['total']} {what} done"
+                if seen.get("workers", 1) > 1:
+                    text += f" · {seen['workers']} in parallel"
+                if seen.get("done"):
+                    elapsed = float(seen.get("elapsed_s") or 0)
+                    left = elapsed / seen["done"] * (seen["total"] - seen["done"])
+                    text += f" · about {max(1, round(left))} s left" if seen["done"] < seen["total"] else ""
+                if text != said:
+                    said = text
+                    _say_progress(text)
+    finally:
+        with _ACTIVE_JOBS_LOCK:
+            _ACTIVE_JOBS.discard(job)
 
 
 # Endpoints that keep what they compute (an option set, "the last dispatch"):
@@ -145,16 +253,25 @@ _KEEPS_RESULTS = ("/api/flexibility/optimize", "/api/contingency/optimize")
 
 def _post(endpoint: str, body: dict) -> dict:
     """Execute a POST request and return parsed JSON or an error dict."""
+    if is_cancelled():
+        raise TurnCancelledError("Study cancelled by operator.")
     body = {k: v for k, v in body.items() if not (k in _LIMIT_KEYS and v is None)}
     if not _RECORDING.get() and endpoint in _KEEPS_RESULTS:
         body["remember"] = False
     url = f"{BASE_URL}{endpoint}"
     try:
-        with httpx.Client(timeout=_timeout_for(endpoint)) as client:
+        timeout_s = _timeout_for(endpoint)
+        if httpx.Client is _ORIG_HTTPX_CLIENT:
+            response = _get_http_pool().post(url, json=body, timeout=timeout_s)
+            response.raise_for_status()
+            return response.json()
+        with httpx.Client(timeout=timeout_s) as client:
             response = client.post(url, json=body)
             response.raise_for_status()
             return response.json()
     except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 499:
+            raise TurnCancelledError("Study cancelled by operator.") from exc
         detail = None
         try:
             payload = exc.response.json()
@@ -178,6 +295,10 @@ def _get(endpoint: str) -> dict:
     """Execute a GET request and return parsed JSON or an error dict."""
     url = f"{BASE_URL}{endpoint}"
     try:
+        if httpx.Client is _ORIG_HTTPX_CLIENT:
+            response = _get_http_pool().get(url, timeout=HTTP_TIMEOUT)
+            response.raise_for_status()
+            return response.json()
         with httpx.Client(timeout=HTTP_TIMEOUT) as client:
             response = client.get(url)
             response.raise_for_status()
@@ -221,10 +342,36 @@ def unrecorded():
         _RECORDING.reset(token)
 
 
+@contextlib.contextmanager
+def capture_results(bucket: list[tuple[str, dict]] | None = None, *, mirror: bool = True):
+    """Isolate `_record` writes to a per-turn list (ContextVar) for multi-session safety.
+    With `mirror=False`, writes go only to `bucket` without touching `_last_tool_results`
+    (used by parallel tool workers before deterministic main-thread re-insertion)."""
+    buf = [] if bucket is None else bucket
+    t1 = _TURN_RESULTS.set(buf)
+    t2 = _TURN_MIRROR.set(mirror)
+    try:
+        yield buf
+    finally:
+        _TURN_RESULTS.reset(t1)
+        _TURN_MIRROR.reset(t2)
+
+
+def current_results() -> list[tuple[str, dict]]:
+    """Return the active turn's captured results if inside `capture_results()`, else `_last_tool_results`."""
+    buf = _TURN_RESULTS.get()
+    return buf if buf is not None else _last_tool_results
+
+
 def _record(name: str, result: dict) -> dict:
-    """Append result to _last_tool_results and return it (not inside `unrecorded`)."""
+    """Append result to the active results list and return it (not inside `unrecorded`)."""
     if _RECORDING.get():
-        _last_tool_results.append((name, result))
+        with _RESULTS_LOCK:
+            buf = _TURN_RESULTS.get()
+            if buf is not None:
+                buf.append((name, result))
+            if _TURN_MIRROR.get():
+                _last_tool_results.append((name, result))
     return result
 
 
@@ -1074,7 +1221,7 @@ def compare_results(
         # infeasible OPF lists no resources, and diffing it against an RSA
         # reported every generator dropping to 0 MW.
         comparable = [
-            r for name, r in _last_tool_results
+            r for name, r in current_results()
             if name in _ALL_COMPARABLE_NAMES and _unusable_for_comparison(r) is None
         ]
         if len(comparable) < 2:
@@ -1901,7 +2048,7 @@ def look_ahead(
 
 def _tools_called() -> set[str]:
     """Tools that returned a result (not an error) so far in this question."""
-    return {name for name, result in _last_tool_results
+    return {name for name, result in current_results()
             if isinstance(result, dict) and not result.get("error") and name != "record_investigation"}
 
 
@@ -1944,7 +2091,7 @@ def record_investigation(symptom: str = "", hypotheses: list | None = None, **kw
         return unsupported
     from . import investigation_record as ir
 
-    rows, problems = ir.validate(hypotheses, _tools_called(), ir.study_factors(_last_tool_results))
+    rows, problems = ir.validate(hypotheses, _tools_called(), ir.study_factors(current_results()))
     if problems:
         return _record("record_investigation", {
             "error": "The investigation record was not accepted: " + " ".join(problems), "problems": problems})

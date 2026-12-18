@@ -646,15 +646,15 @@ causes interact. See
 | --- | --- |
 | The decomposition | `backend/investigation.py` (`diff`, `group`, `shapley`, `decompose`) |
 | The classical views | `backend/classical.py` (`linear_estimates`, `trace_branch`) |
-| The endpoint | `POST /api/investigate` in `backend/main_backend.py` (reference, symptom, levers) |
+| The endpoint | `POST /api/investigate` in `backend/routers/investigation.py` → `backend/main_backend.py` (reference, symptom, levers) |
 | The tool | `investigate` in `llm_agent/agent/tools.py`, schema in `tool_schemas.py` |
-| The chart | `render_investigation` in `llm_agent/agent/renderers.py` |
-| The record of an investigation | `record_investigation` in `llm_agent/agent/tools.py`; its checks in `llm_agent/agent/investigation_record.py`; the card in `llm_agent/app.py` |
+| The chart | `render_investigation` in `llm_agent/agent/renderers/investigation.py` |
+| The record of an investigation | `record_investigation` in `llm_agent/agent/tools.py`; its checks in `llm_agent/agent/investigation_record.py`; the card in `llm_agent/ui/evidence_card.py` |
 | The answer against the record (grader) | `evaluation/graders/investigation.py` |
 | The tools investigations lacked | `evaluation/tool_requests.py` (`python -m evaluation.tool_requests`) |
-| Recurring causes, prevention | `_investigate_recurring`, `POST /api/investigate/prevention` in `backend/main_backend.py`; the tool `test_prevention` |
+| Recurring causes, prevention | `_investigate_recurring`, `POST /api/investigate/prevention` in `backend/routers/investigation.py` → `backend/main_backend.py`; the tool `test_prevention` |
 | Physical or a fault in the data | `backend/plausibility.py` (`check`); `_data_inspector` in `backend/main_backend.py` |
-| Looking ahead | `POST /api/investigate/look_ahead` in `backend/main_backend.py`; the tool `look_ahead`; `render_look_ahead` |
-| The report | `llm_agent/agent/investigation_report.py`; the download in `llm_agent/app.py` |
+| Looking ahead | `POST /api/investigate/look_ahead` in `backend/routers/investigation.py` → `backend/main_backend.py`; the tool `look_ahead`; `render_look_ahead` in `llm_agent/agent/renderers/investigation.py` |
+| The report | `llm_agent/agent/investigation_report.py`; the download in `llm_agent/ui/evidence_card.py` |
 | The bench and the agent tasks | `evaluation/investigation.py` |
 | Tests | `tests/test_investigation.py` |

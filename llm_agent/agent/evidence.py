@@ -251,11 +251,20 @@ def _best_source(claim, path: str, sources: list) -> str:
     return min(clean, key=lambda p: (_STRENGTH.get(_path_level(p), 5), 0 if p == path else 1))
 
 
+def _strip_earlier(path: str) -> tuple[str, bool]:
+    """Strip the `earlier:` prefix attached to results from preceding turns so
+    tool-name and path-rule classification sees the true originating study."""
+    if path.startswith("earlier:"):
+        return path[8:], True
+    return path, False
+
+
 def _path_level(path: str) -> str:
-    match = _TOOL_RE.match(path)
+    effective, _ = _strip_earlier(path)
+    match = _TOOL_RE.match(effective)
     tool = match.group(1) if match else ""
     for pattern, level, _note in _PATH_RULES:
-        if pattern.search(path):
+        if pattern.search(effective):
             return level
     return reg.evidence(tool)
 
@@ -281,19 +290,27 @@ def _figure_level(verdict, record: dict, proofs: set, forecast: set, given: set,
                 "assumed: a setting the agent chose" if assumed else "given in your question")
     if sources:
         path = _best_source(verdict.claim, path, sources)
-    match = _TOOL_RE.match(path)
+    effective, from_earlier = _strip_earlier(path)
+    match = _TOOL_RE.match(effective)
     tool = match.group(1) if match else ""
-    source = f"{reg.label(tool)} · {_humanise(path)}".rstrip(" ·")
-    if "no_dispatch_check" in path:
-        return (PROVED if "no_dispatch" in proofs else reg.evidence(tool)), source, ""
+    source = f"{reg.label(tool)} · {_humanise(effective)}".rstrip(" ·")
+    if "no_dispatch_check" in effective:
+        return (PROVED if "no_dispatch" in proofs else reg.evidence(tool)), source, (
+            "from an earlier turn" if from_earlier else ""
+        )
     for pattern, level, note in _PATH_RULES:
-        if pattern.search(path):
+        if pattern.search(effective):
             if level == INPUT:                      # a setting the study ran with, echoed back
                 note = ("given in your question" if verdict.claim.value in given
                         else "assumed: a setting the question did not give")
+            elif from_earlier and not note:
+                note = "from an earlier turn"
             return level, source, note
     level = reg.evidence(tool)
-    note = "on forecast data" if tool in forecast and level in (POWER_FLOW, OPTIMISED, ESTIMATED) else ""
+    if from_earlier:
+        note = "from an earlier turn"
+    else:
+        note = "on forecast data" if tool in forecast and level in (POWER_FLOW, OPTIMISED, ESTIMATED) else ""
     return level, source, note
 
 
@@ -421,15 +438,21 @@ def _assertion(sentence: str, proofs: set, studied: str | None) -> tuple[str, st
 # The ledger
 # ---------------------------------------------------------------------------
 
-def build(record: dict) -> Ledger:
+def build(record: dict, *, ctx: Any = None) -> Ledger:
     """Every claim of one turn's answer, graded. Pure: the turn record in."""
-    answer = record.get("assistant") or ""
-    proofs, studied = _turn_facts(record)
+    answer = (record.get("assistant") or "") if ctx is None else ctx.answer
+    if ctx is not None:
+        proofs, studied = ctx.proofs, ctx.studied
+        sources = ctx.sources
+        report = ctx.provenance_report
+    else:
+        proofs, studied = _turn_facts(record)
+        sources = collect_sources(record)
+        report = _check_provenance(record)
     forecast = _forecast_tools(record)
     given = _prompt_numbers(record)
-    sources = collect_sources(record)
     claims: list[ClaimEvidence] = []
-    for verdict in _check_provenance(record).verdicts:
+    for verdict in report.verdicts:
         level, source, note = _figure_level(verdict, record, proofs, forecast, given, sources)
         if verdict.status == IMPRECISE and not note:
             note = "rounded differently in the text"
@@ -453,18 +476,29 @@ def build(record: dict) -> Ledger:
     return Ledger(tuple(claims))
 
 
-def check_answer(answer: str, record: dict) -> list[ClaimEvidence]:
+def check_answer(answer: str, record: dict, *, ctx: Any = None) -> list[ClaimEvidence]:
     """The overstated claims of a draft answer (for reflection and the graders)."""
+    if ctx is not None and ctx.answer == (answer or ""):
+        return list(ctx.evidence_ledger.overstated)
     return list(build({**record, "assistant": answer}).overstated)
 
 
-def as_conflicts(answer: str, record: dict) -> list:
-    """The overstated claims as characterisation conflicts (path `evidence`),
-    so the answer review, the audit panel and the advisor show them with the
-    other findings."""
-    from .characterisation import Conflict
-    return [Conflict(0.0, None, c.text[:240], "evidence", c.level, c.note, study=True)
-            for c in check_answer(answer, record)]
+def as_conflicts(answer: str, record: dict, *, ctx: Any = None) -> list:
+    """The overstated claims as typed `EvidenceFinding` records (path `evidence`),
+    compatible with the answer review, the audit panel and the advisor."""
+    from .turn_analysis import EvidenceFinding
+    return [
+        EvidenceFinding(
+            category="evidence",
+            code=c.level,
+            severity="error",
+            context=c.text[:240],
+            detail=c.note,
+            path="evidence",
+            study=True,
+        )
+        for c in check_answer(answer, record, ctx=ctx)
+    ]
 
 
 def format_overstated(claims: Iterable[ClaimEvidence]) -> str:

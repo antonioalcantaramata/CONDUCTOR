@@ -31,7 +31,8 @@ from typing import Any, NamedTuple
 
 from . import usage
 from .tool_registry import OVER_TIME
-from .provenance import MISATTRIBUTED, UNGROUNDED, check_answer, collect_sources, subject_names
+from .provenance import MISATTRIBUTED, UNGROUNDED, check_answer
+from .turn_analysis import TurnAnalysisContext
 
 logger = logging.getLogger(__name__)
 
@@ -850,12 +851,15 @@ def _figure_check(records: list[dict]):
     """A function returning the figures in a text that no record contains."""
     sources = []
     subjects: set[str] = set()
+    ignore_names: set[str] = set()
     for record in records:
-        sources.extend(collect_sources(record))
-        subjects |= set(subject_names(record))
+        ctx = TurnAnalysisContext.build(record)
+        sources.extend(ctx.sources)
+        subjects |= set(ctx.subject_names)
+        ignore_names |= set(ctx.digit_element_names)
 
     def unverified(text: str) -> tuple[str, ...]:
-        report = check_answer(text, sources, subjects=subjects)
+        report = check_answer(text, sources, subjects=subjects, ignore_names=frozenset(ignore_names))
         return tuple(
             f"{v.claim.value:g}" + (f" {v.claim.unit}" if v.claim.unit else "")
             for v in report.verdicts if v.status in (UNGROUNDED, MISATTRIBUTED)

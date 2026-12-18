@@ -1,10 +1,15 @@
 #!/usr/bin/env python
 # coding: utf-8
 
+import logging
+
 import pandas as pd
-import pandapower.networks
 import pandapower as pp
 from pandapower.powerflow import LoadflowNotConverged
+
+from rsa_engine import extract_violations_fast
+
+logger = logging.getLogger(__name__)
 
 
 def contingency_assessment_single(
@@ -51,75 +56,44 @@ def contingency_assessment_single(
     Element indices in the rows are the pandapower index labels, which need
     not run 0..n-1.
     """
+    logger.debug("Contingency assessment: outage %s index=%s", element, element_index)
 
-    print("\n================ Contingency Assessment (Single Outage) =============================")
-    print("=====================================================================================\n")
-    print(f"→ Outage Element: {element.upper()} | Index: {element_index}\n")
-
-    # ---------------------------------------------------------
-    # Define violation thresholds (use passed-in values)
-    # ---------------------------------------------------------
-    max_line_loading = max_line_loading_pct
-    max_trafo_loading = max_trafo_loading_pct
-
-    # Attempt power flow
+    # Attempt power flow (warm-start from existing solution when available, fallback to auto)
+    pf_converged = False
     try:
-        pp.runpp(net)
-        pf_converged = True
+        if getattr(net, "converged", False) and not net.res_bus.empty:
+            try:
+                pp.runpp(net, init="results")
+                pf_converged = True
+            except LoadflowNotConverged:
+                pp.runpp(net)
+                pf_converged = True
+        else:
+            pp.runpp(net)
+            pf_converged = True
     except LoadflowNotConverged:
         pf_converged = False
 
     # If PF did not converge → return empty result
     if not pf_converged:
-        print(f"⚠️ Power flow did NOT converge after outage of {element} {element_index}.")
+        logger.debug("Power flow did NOT converge after outage of %s %s.", element, element_index)
         return pd.DataFrame(), net
 
-    # ---------------------------------------------------------
-    # Collect Violations
-    # ---------------------------------------------------------
-    results = []
-
-    # Voltage violations
-    for bus_idx, vm in net.res_bus.vm_pu.items():
-        if vm > vm_upper or vm < vm_lower:
-            results.append({
-                "timestamp": timestamp,
-                "outage_type": element,
-                "outage_element_index": element_index,  # store the element taken out
-                "violation_type": "bus_vm_pu",
-                "violation_element_index": int(bus_idx),
-                "value": round(vm, 3)
-            })
-
-    # Line overloads
-    for line_idx, loading in net.res_line.loading_percent.items():
-        if loading > max_line_loading:
-            results.append({
-                "timestamp": timestamp,
-                "outage_type": element,
-                "outage_element_index": element_index,
-                "violation_type": "line_loading",
-                "violation_element_index": int(line_idx),
-                "value": round(loading, 2)
-            })
-
-    # Transformer overloads
-    for trafo_idx, loading in net.res_trafo.loading_percent.items():
-        if loading > max_trafo_loading:
-            results.append({
-                "timestamp": timestamp,
-                "outage_type": element,
-                "outage_element_index": element_index,
-                "violation_type": "trafo_loading",
-                "violation_element_index": int(trafo_idx),
-                "value": round(loading, 2)
-            })
+    results = extract_violations_fast(
+        net,
+        timestamp,
+        vm_lower=vm_lower,
+        vm_upper=vm_upper,
+        max_line_loading_pct=max_line_loading_pct,
+        max_trafo_loading_pct=max_trafo_loading_pct,
+        float_tol=0.0,
+        outage_type=element,
+        outage_index=element_index,
+        with_names=False,
+    )
 
     df_results = pd.DataFrame(results)
-
-    print("✅ Contingency assessment completed.\n")
-    print("=======================================================================\n")
-
+    logger.debug("Contingency assessment completed: %d violation(s).", len(results))
     return df_results, net
 
 

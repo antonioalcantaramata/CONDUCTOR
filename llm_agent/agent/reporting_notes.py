@@ -85,6 +85,73 @@ NOTES: dict[str, str] = {
         "percent; (d) with `conditional_bins`, compare high- and low-risk bins with their sample counts, so "
         "sparse bins are not over-read; (e) if `used_margin_fallback` is true, say hard violations were rare "
         "and the reading is margin-based."),
+    "optimize_flexibility": (
+        "Post-OPF bus voltages are in `bus_voltages_post_opf` (bounds in `opf_vm_lower_used`/`opf_vm_upper_used`) "
+        "— do not run `run_rsa` to verify. When `dispatch_pre_disable` is present, compare pre-outage vs `Pg_base` "
+        "(post-disable seed) vs `Pg_new` (OPF). For `options=true`: present options side by side (units called "
+        "`instructions`: P/V/Q, MW moved, import, cost, gap to cheapest; do NOT pick one for the operator); flag "
+        "any `power_flow_check` failure; quote `costs.prices_from`, `also`, `optimality` (`lower_bound_eur_per_h`, "
+        "`gap_eur_per_h`; call cheapest best possible only if `best_possible` is true), `near_optimal_ranges` and "
+        "each near-optimal alternative's `avoids`/`adds`; for `n1`: report studied outages, `not_secured`, "
+        "`skipped`, each option's `n1.screen`, and security cost vs cheapest (valid for studied outages at this "
+        "moment only). On infeasibility: report `no_dispatch_check` ('proved' only if `no_dispatch_exists`), "
+        "`last_resort` (demand response `load_actions` before load relief), and `switching` candidates as screens. "
+        "Note `found_by_relaxation` if true."),
+    "optimize_contingency": (
+        "Post-OPF bus voltages are in `bus_voltages_post_opf` (bounds in `opf_vm_lower_used`/`opf_vm_upper_used`). "
+        "When `options=true`, present options side by side without picking one, flagging any failed "
+        "`power_flow_check` and quoting `costs.prices_from` and `optimality`. On infeasibility, report "
+        "`no_dispatch_check` ('proved' only if `no_dispatch_exists`), `last_resort` and `switching` screens."),
+    "evaluate_kpis": (
+        "Compare schedule vs corrective action (`after_is` says which; `'schedule'` means none needed) and report "
+        "both value and change: KPI-1 target demand flexibility (spare upward capacity ÷ demand; compare "
+        "`deliverable_up_mw`), KPI-2 flexibility utilisation (`required_mw` ÷ `moved_mw`, with its note), KPI-3 "
+        "prevented violation ratio (say 'nothing to prevent', never 0 %, when schedule has no violations), margins "
+        "(`violations`, `vm_margin_pu`, `loading_headroom_pct`, `n1_outages_with_violations` of `n1_outages_tested`), "
+        "`deliverable_up_mw`/`_down_mw` and costs (negative = saving; missing = unknown, not zero)."),
+    "kpis_over_time": (
+        "Summarise KPI-1, KPI-2, KPI-3, margins (`vm_margin_pu`, `loading_headroom_pct`, N-1 outages), deliverable "
+        "flexibility and costs across the window against the schedule (`after_is`). A missing KPI-3 means nothing "
+        "to prevent, never 0 %."),
+    "investigate": (
+        "Report in order: if `data_check` flags suspicious members, lead with checking the data before acting; if "
+        "`no_symptom`, state the element is within limits and do not invent causes; if `choose`, ask which. "
+        "Otherwise report comparison (`reference.label`, `.why`), causes/contributors (`share_pct`) and "
+        "counteracting factors, `interactions`, any `undo_alone_within_limits` counterfactual, `drill_down`, "
+        "`reference_robustness`, and `levers.recommended_action.text` verbatim. Call `record_investigation` once "
+        "before answering with every hypothesis (supported, refuted, and only genuinely untestable ones as "
+        "`untested`)."),
+    "compute_violation_attribution": (
+        "Report `recommended_action.text` verbatim for each violated element (never assemble actions from driver "
+        "fields or judge feasibility yourself). Give the largest driver with sensitivity and whether drivers are "
+        "controllable (generators) or diagnostic loads (`actionable: false` with `would_require_mw`/`_mvar` — "
+        "counterfactual only, never a recommendation). Quote `max_deliverable_mw`/`_mvar` when a relief is null. "
+        "Group violations sharing the same drivers/action. Sensitivities are local; percentage shares come only "
+        "from `investigate`."),
+    "compare_results": (
+        "Narrate signed deltas (positive = higher in B, stating baseline vs scenario): (a) generators with largest "
+        "|ΔPg|; (b) external-grid ΔPg (import up/down); (c) worst |ΔVm| if present; (d) KPI changes."),
+    "find_worst_case_timestamp": (
+        "Narrate: (a) worst timestamp and value for the requested metric; (b) correlated stress if several metrics "
+        "in `worst_per_metric` peak near the same time; (c) `n_scanned`."),
+    "get_element_timeseries": (
+        "Narrate min/max values with their timestamps and flag any violation ticks."),
+    "look_ahead": (
+        "Per episode report when it happens, main cause, `decide_by`/`decide_now`, smallest sufficient action and "
+        "`holds_under` forecast error (or `no_action`). State clearly these are forecast expectations, not facts."),
+    "flexibility_over_time": (
+        "For `hold`: state until when the option holds. For `plan`: compare linked plan vs each moment alone "
+        "(instructions, MW moved, cost). For `security`: report N-1 security cost vs cheapest (schedule is a "
+        "reference only where `schedule_meets_limits` is false) and always quote full-screen "
+        "`n1_outages_with_violations` of `outages_tested`, not only `outages_studied_by_the_opf`."),
+    "edit_proposal": (
+        "If `needs_operator` is returned, ask its question and options verbatim and stop. State any `assumed` "
+        "values filled in (and that they can be changed) plus any `notes`."),
+    "compare_networks": (
+        "Name each proposal by its id in the first sentence. Quote `changes` (proposal minus base) directly, "
+        "`table` when ranking `proposals`, and `network.added_elements_at_tick` when injections differ from rated "
+        "size. For a single-moment comparison, state the verdict is for that moment only and offer a time scan "
+        "(`study='scan'`) and N-1 at the proposal's worst moment if not yet run."),
 }
 
 

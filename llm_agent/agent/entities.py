@@ -96,13 +96,36 @@ _FROM_NAME_RE = re.compile(
 _SOURCE_COLUMN_RE = re.compile(r"\b(?:source|type|technology|kind|fuel|energy|generation)\b", re.IGNORECASE)
 # A question about units of one source: "Which units are wind turbines?", "Where is the storage?".
 _ASKS_RE = re.compile(r"\b(?:which|where|what|list|name|identify|how many)\b", re.IGNORECASE)
-# The head of a list of units by source: "10 solar units:", "the solar PV units are", "solar units —", "the
-# storage unit, Battery Storage 3,". Only with
+# The head of a list of units by source: "10 solar units:", "10 solar units (PV 3, …)", "the solar PV units are",
+# "solar units —", "solar units, including …", "the storage unit, Battery Storage 3,". Only with
 # the marker: "the eight PV units and WKA 7" is not a list of PV units that WKA 7 belongs to.
 _LIST_HEAD_RE = re.compile(
-    r"\b(?P<src>wind|solar|pv|photovoltaic|hydro|thermal|nuclear|storage|battery)\b(?:\s+(?:pv|photovoltaic))?"
-    r"\s+(?:units?|generators?|plants?|farms?|parks?)\b(?:\s+(?:are|is|include|includes)\b\s*:?|\s*[:—–,])",
-    re.IGNORECASE)
+    r"\b(?P<src>wind|solar|pv|photovoltaic|hydro|thermal|gas|coal|diesel|chp|nuclear|storage|battery|batteries)\b"
+    r"(?:\s+(?:pv|photovoltaic))?"
+    r"\s+(?:units?|generators?|plants?|farms?|parks?|turbines?|arrays?|stations?|systems?|assets?|resources?|"
+    r"installations?|facilities?)\b"
+    r"(?:\s*\(\d+\))?"
+    r"(?:\s+(?:are|is|include|includes|including|comprising|consisting\s+of|namely|such\s+as|listed\s+as)\b\s*:?|"
+    r"\s*,\s*(?:including|namely|such\s+as|comprising)\b\s*:?|"
+    r"\s*[:—–,(])",
+    re.IGNORECASE,
+)
+# Reverse/predicate list: "PV 3, PV 4, Solar Farm North, and PV Park East are solar units."
+_PREDICATE_LIST_RE = re.compile(
+    r"\b(?:are|were)\s+(?:all\s+|both\s+)?(?:classified\s+as\s+|listed\s+as\s+|considered\s+)?"
+    r"(?:the\s+)?(?P<src>wind|solar|pv|photovoltaic|hydro|thermal|gas|coal|diesel|chp|nuclear|storage|battery|batteries)\b"
+    r"(?:\s+(?:pv|photovoltaic))?"
+    r"(?:\s+(?:units?|generators?|plants?|farms?|parks?|turbines?|arrays?|stations?|systems?|assets?|resources?))?",
+    re.IGNORECASE,
+)
+# A standalone bullet-list heading without a trailing colon: "### Solar units", "Solar PV units (10)".
+_HEADING_SRC_RE = re.compile(
+    r"^(?:the\s+)?(?:\d+\s+)?(?P<src>wind|solar|pv|photovoltaic|hydro|thermal|gas|coal|diesel|chp|nuclear|storage|battery|batteries)"
+    r"(?:\s+(?:pv|photovoltaic))?"
+    r"\s+(?:units?|generators?|plants?|farms?|parks?|turbines?|arrays?|stations?|systems?|assets?|resources?)"
+    r"(?:\s*\(\d+\))?\s*:?$",
+    re.IGNORECASE,
+)
 _GROUP_RE = re.compile(
     r"\b(?P<kind>renewables?|wind|solar|pv|photovoltaic)\b(?:[- ](?:generation|output|production|capacity|power|"
     r"units?|farms?|parks?|plants?|generators?|in[- ]feed))", re.IGNORECASE)
@@ -254,6 +277,11 @@ def check_answer(answer: str, record: dict) -> list[Issue]:
                                r"(?:,\s*(?:an?|the)\s+|\(\s*|(?:is|was|are|were)\s+(?:an?\s+|the\s+)?|"
                                r"[—–-]\s*(?:an?\s+|the\s+)?)(?:(?!(?:and|or|but|while|whereas)\b)[\w-]+\s+){0,2}?"
                                r"(?:" + pat + r")", after, re.IGNORECASE)
+            if follows and re.search(r"\b(?:are|were)\b", follows.group(0), re.IGNORECASE):
+                rest_after = after[follows.end():follows.end() + 25]
+                if re.match(r"\s*(?:,|and|or|/)\s*(?:" + "|".join(patterns.values()) + r")",
+                            rest_after, re.IGNORECASE):
+                    follows = None
             precedes = re.search(r"(?:" + pat + r")(?:\s+(?:unit|farm|park|plant|generator|turbine|array|"
                                  r"station|load|customer|site)s?)?\s*$", before, re.IGNORECASE)
             if follows or precedes:
@@ -275,17 +303,67 @@ def check_answer(answer: str, record: dict) -> list[Issue]:
                                             ms[max(0, m.start() - 30):m.start()], re.IGNORECASE):
                     continue
                 tail = sentence[m.start() + len(m.group(0).rstrip()):]
-                # The list ends at the next source word or at a closing dash ("—PV 3 … PV 11—and WKA 7").
+                in_paren = m.group(0).rstrip().endswith("(")
+                # The list ends at the next source word, closing paren (for parenthetical lists),
+                # or at a closing dash ("—PV 3 … PV 11—and WKA 7").
                 # A source word that starts a name ("PV 61", one the network does not have) is not a new list.
                 mt = masked(tail)
                 ends = [n.start() for pat in _SOURCE_WORDS.values() for n in re.finditer(pat, mt, re.IGNORECASE)
                         if not re.match(r"\s*\d", mt[n.end():])]
                 ends += [n.start() for n in re.finditer(r"[—–;]|\.[\"”’']*\s", tail) if n.start() > 0]
+                if in_paren:
+                    close = tail.find(")")
+                    if close >= 0:
+                        ends.append(close)
                 stop = min(ends or [len(tail)])
                 for name, unit in units.items():
                     if not _mentions(tail[:stop], name) or _operator_said(name, [src]):
                         continue
                     # Its own description wins over the list's ("WKA 7 (wind)").
+                    if any(attached(sentence, at, name, _SOURCE_WORDS) for at in _mentions(sentence, name)):
+                        continue
+                    if unit["basis"] != "unknown" and unit["source"] != src:
+                        issues.append(Issue(CONTRADICTED, raw[:240], f"lists {name} among the {src} units, but it "
+                                                                      f"is {unit['source']} ({unit['basis']})"))
+                    elif unit["basis"] == NAMED and not _FROM_NAME_RE.search(sentence):
+                        issues.append(Issue(UNSUPPORTED, raw[:240], _name_only(name, src)))
+
+            # 1e. Reverse/predicate list: "PV 3, Solar Farm North, and PV Park East are solar units."
+            # Only triggers when ≥2 units share a clean subject list immediately before "are/were <source>".
+            for m in _PREDICATE_LIST_RE.finditer(ms):
+                src = next((k for k, pat in _SOURCE_WORDS.items()
+                            if re.fullmatch(pat, m.group("src"), re.IGNORECASE)), None)
+                if src is None:
+                    continue
+                # Skip compound predicates ("are solar and wind units").
+                after_pred = ms[m.end():m.end() + 25]
+                if re.match(r"\s*(?:,|and|or|/)\s*(?:" + "|".join(_SOURCE_WORDS.values()) + r")",
+                            after_pred, re.IGNORECASE):
+                    continue
+                head_raw = sentence[:m.start()]
+                # Cut at the last clause boundary before the predicate.
+                cut = max((b.end() for b in re.finditer(r"[;:—–]|\.\s", head_raw)), default=0)
+                clause_raw = head_raw[cut:]
+                clause_masked = ms[cut:m.start()]
+                if _DENIED_RE.search(clause_masked):
+                    continue
+                # Find units mentioned in this subject clause and verify they form a pure list.
+                found_units = [(at, name) for name in units for at in _mentions(clause_raw, name)]
+                found_units.sort()
+                if len({name for _, name in found_units}) < 2:
+                    continue
+                # Between the first unit and the predicate, masked text (ignoring parentheticals)
+                # should contain only list glue (commas, "and", "both", "all", whitespace) — not
+                # another clause or verb.
+                first_pos = found_units[0][0]
+                glue = re.sub(r"\([^)]*\)", " ", clause_masked[first_pos:])
+                if not re.fullmatch(r"[\s,&/\"”’'\-\u2013\u2014]*(?:(?:and|both|all|the)\b[\s,&/\"”’'\-\u2013\u2014]*)*",
+                                    glue, re.IGNORECASE):
+                    continue
+                for _, name in found_units:
+                    unit = units[name]
+                    if _operator_said(name, [src]):
+                        continue
                     if any(attached(sentence, at, name, _SOURCE_WORDS) for at in _mentions(sentence, name)):
                         continue
                     if unit["basis"] != "unknown" and unit["source"] != src:
@@ -591,10 +669,13 @@ def _joined_lists(answer: str) -> list[str]:
             out.append(head + " " + ", ".join(items) + ".")
         head, items = None, []
         stripped = _clean(line).strip()
-        # Only a head that lists one source ("There are 10 solar units:"): under "15 units:", each bullet is its own
-        # claim ("- 8 solar units: …", "- 1 wind unit: WKA 7"), read as a sentence of its own.
+        heading_text = stripped.lstrip("#").strip()
+        # Only a head that lists one source ("There are 10 solar units:", "### Solar units",
+        # "Solar PV units (10)"): under "15 units:", each bullet is its own claim.
         if stripped.endswith(":") and _LIST_HEAD_RE.search(stripped):
             head = stripped
+        elif _HEADING_SRC_RE.match(heading_text):
+            head = re.sub(r"\s*\(\d+\)\s*:?$", "", heading_text).rstrip(":") + ":"
     return out
 
 
@@ -632,8 +713,18 @@ def _table_claims(answer: str, units: dict) -> list[tuple[str, str, str]]:
 
 
 def as_conflicts(answer: str, record: dict) -> list:
-    """The issues as characterisation conflicts (path `entities`), so the
-    answer review, the audit panel and the advisor show them with the others."""
-    from .characterisation import Conflict
-    return [Conflict(0.0, None, i.text, "entities", i.kind, i.note, study=True)
-            for i in check_answer(answer, record)]
+    """The issues as typed `EntityFinding` records (path `entities`), compatible
+    with the answer review, the audit panel and the advisor."""
+    from .turn_analysis import EntityFinding
+    return [
+        EntityFinding(
+            category="entity",
+            code=i.kind,
+            severity="error" if i.kind == CONTRADICTED else "warning",
+            context=i.text,
+            detail=i.note,
+            path="entities",
+            study=True,
+        )
+        for i in check_answer(answer, record)
+    ]

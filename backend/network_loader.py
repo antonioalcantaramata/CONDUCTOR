@@ -208,11 +208,18 @@ def read_cgmes(path: str, partial: bool = False) -> pp.pandapowerNet:
         if not xml_heads or not any(b"TC57/CIM" in h or b"iec.ch" in h for h in xml_heads):
             raise CgmesError("This zip holds no CIM/CGMES profiles (XML files in the IEC CIM namespace).")
         version = "3.0" if any(b"CIM100" in h for h in xml_heads) else "2.4.15"
+        import cim_model
+        parsed_cim = None
+        if version == "3.0":
+            try:
+                parsed_cim = cim_model.CimModel.read_cached(path)
+            except Exception:  # noqa: BLE001
+                parsed_cim = None
         logging.disable(logging.CRITICAL)
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                net = (_from_cim_v3(files, path) if version == "3.0"
+                net = (_from_cim_v3(files, path, model=parsed_cim) if version == "3.0"
                        else from_cim(file_list=files, cgmes_version=version))
         finally:
             logging.disable(logging.NOTSET)
@@ -327,7 +334,7 @@ def read_cgmes(path: str, partial: bool = False) -> pp.pandapowerNet:
 _V3_IN_SERVICE_FROM_EQ = ("ACLineSegment", "DCLineSegment", "EquivalentBranch", "SeriesCompensator")
 
 
-def _from_cim_v3(files: list, source: str):
+def _from_cim_v3(files: list, source: str, model=None):
     """A CGMES 3.0 model through pandapower's converter, with what its 3.0 parser drops put back. pandapower 3.5's
     3.0 data structure has no inService for a line (CGMES 3.0 states it in SSH, and may leave it out — then the
     equipment is in service), which its converter then reads: without it pandapower cannot read a 3.0 model with
@@ -349,7 +356,8 @@ def _from_cim_v3(files: list, source: str):
         return s
     parser.get_cim_data_structure = extended
     parser.parse_files(file_list=files, prepare_cim_net=True, set_data_types=True)
-    model = cim_model.CimModel.read(source)
+    if model is None:
+        model = cim_model.CimModel.read_cached(source)
     for cls in _V3_IN_SERVICE_FROM_EQ:
         df = parser.cim["eq"].get(cls)
         if isinstance(df, pd.DataFrame) and len(df):
@@ -422,16 +430,17 @@ _SWITCH_TYPE = {"Recloser": "CB", "ProtectedSwitch": "CB", "DisconnectingCircuit
                 "Sectionaliser": "LBS"}
 
 
-def add_unconverted_switches(net, path: str) -> list[tuple[str, str]]:
+def add_unconverted_switches(net, path: str, model=None) -> list[tuple[str, str]]:
     """Add to `net` each switch of the CGMES model at `path` whose class the converter does not read, as a
     bus–bus switch between the buses of its two terminals, open or closed as the model has it now (SSH), with its
     mRID and class (`origin_id`, `origin_class`). Returns [(name, class)] of those added. A switch whose terminals
     fall on one bus (a bus-branch model merges them) changes nothing and is not added."""
     import cim_model
-    try:
-        model = cim_model.CimModel.read(path)
-    except Exception:  # noqa: BLE001 — the converter read it; without our own read, nothing is added
-        return []
+    if model is None:
+        try:
+            model = cim_model.CimModel.read_cached(path)
+        except Exception:  # noqa: BLE001 — the converter read it; without our own read, nothing is added
+            return []
     unread = model.of(*_UNREAD_SWITCHES)
     if not unread or "origin_id" not in net.bus.columns:
         return []

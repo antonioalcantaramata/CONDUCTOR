@@ -25,17 +25,19 @@ it. Always in view:
   worded beyond what backs it: "proved" or "impossible" with no certificate,
   "secure" with no study. **⚠ to check** counts anything the checks flagged.
 - **Reading check** — whether the conclusion depends on how your question was
-  read. CONDUCTOR re-ran the answer's studies under what the question left open
+  read. CONDUCTOR re-runs the answer's studies asynchronously right after the
+  answer appears (without blocking streaming) under what the question left open
   (the load power factor, the loading limit, the voltage band, measured or
-  forecast data) and compared the conclusions: ✓ it holds, ↗ a figure moves by
-  more than 10 %, ⚠ the conclusion changes: the answer depends on a value you
-  did not give. When it changes, the row names the
+  forecast data) and updates the card in place with the comparison: ✓ it holds,
+  ↗ a figure moves by more than 10 %, ⚠ the conclusion changes: the answer
+  depends on a value you did not give. When it changes, the row names the
   reading and what it gives — for example *Conclusion changes with loads at power factor
   1.00 instead of 0.95 (the default) — not secure, 1 violation* — and the
   Readings tab lists
   every other reading. Say which reading you meant, or ask again with it;
   CONDUCTOR keeps the finding with the answer, so it knows in your next
-  question.
+  question. Follow-up questions also preserve the evidence level of figures
+  carried over from the previous turn's studies (*from an earlier turn*).
 - **Mark figures** colours each figure in the text by its level; hover over one
   for where it came from.
 - **Details**, with what ran, how many figures were traced and how long the

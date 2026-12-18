@@ -91,6 +91,10 @@ def probe(host: str | None = None) -> dict:
     return out
 
 
+_ORIG_HTTPX_POST = httpx.post
+_ORIG_HTTPX_GET = httpx.get
+
+
 class OllamaProvider:
     """LLMProvider backed by a local Ollama server."""
 
@@ -238,6 +242,15 @@ class OllamaProvider:
 
     # -- warm-up -----------------------------------------------------------
 
+    def _http_client(self) -> httpx.Client:
+        client = getattr(self, "_pooled_client", None)
+        if client is None or client.is_closed:
+            client = httpx.Client(
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+            self._pooled_client = client
+        return client
+
     def is_registered(self) -> bool:
         """
         Whether Ollama still lists this model as loaded.
@@ -249,7 +262,10 @@ class OllamaProvider:
         something is warm; only to decide whether a warning is worth showing.
         """
         try:
-            resp = httpx.get(f"{self.host}/api/ps", timeout=5)
+            if httpx.get is _ORIG_HTTPX_GET:
+                resp = self._http_client().get(f"{self.host}/api/ps", timeout=5)
+            else:
+                resp = httpx.get(f"{self.host}/api/ps", timeout=5)
             resp.raise_for_status()
             running = {m.get("model", "") for m in resp.json().get("models", [])}
             return bool({self.model, f"{self.model}:latest"} & running)
@@ -289,7 +305,12 @@ class OllamaProvider:
             },
         }
         try:
-            resp = httpx.post(f"{self.host}/api/chat", json=payload, timeout=self.timeout_s)
+            if httpx.post is _ORIG_HTTPX_POST:
+                resp = self._http_client().post(
+                    f"{self.host}/api/chat", json=payload, timeout=self.timeout_s
+                )
+            else:
+                resp = httpx.post(f"{self.host}/api/chat", json=payload, timeout=self.timeout_s)
             elapsed = _time.perf_counter() - started
             if resp.status_code != 200:
                 return elapsed, self._describe_http_error(resp)
@@ -342,9 +363,14 @@ class OllamaProvider:
         self._check_fits(payload)
 
         try:
-            resp = httpx.post(
-                f"{self.host}/api/chat", json=payload, timeout=self.timeout_s
-            )
+            if httpx.post is _ORIG_HTTPX_POST:
+                resp = self._http_client().post(
+                    f"{self.host}/api/chat", json=payload, timeout=self.timeout_s
+                )
+            else:
+                resp = httpx.post(
+                    f"{self.host}/api/chat", json=payload, timeout=self.timeout_s
+                )
         except httpx.TimeoutException as exc:
             raise RuntimeError(
                 f"⚠️ **Ollama timed out after {self.timeout_s:.0f}s.**\n\n"
@@ -361,6 +387,85 @@ class OllamaProvider:
             raise RuntimeError(self._describe_http_error(resp))
 
         return self._to_model_response(resp.json())
+
+    def stream_chat(
+        self,
+        messages: list[dict],
+        tools: list,
+        system: str,
+        on_event: Callable[[str, dict], None] | None = None,
+        on_text_chunk: Callable[[str], None] | None = None,
+    ) -> ModelResponse:
+        """Stream text tokens via Ollama NDJSON (`stream: True`), preserving final
+        usage/eval counts and tool calls."""
+        if on_text_chunk is None or httpx.post is not _ORIG_HTTPX_POST:
+            resp = self.chat(messages, tools, system, on_event=on_event)
+            if on_text_chunk is not None and not resp.wants_tools and resp.text:
+                on_text_chunk(resp.text)
+            return resp
+        self.preflight()
+        if on_event and not self.is_registered():
+            on_event("model_loading", {"model": self.model})
+        payload = {
+            "model": self.model,
+            "messages": self._to_ollama_messages(messages, system),
+            "stream": True,
+            "think": self.think,
+            "keep_alive": self.keep_alive,
+            "options": {"num_ctx": self.num_ctx, "temperature": 0},
+        }
+        if tools:
+            payload["tools"] = to_json_schema_tools(tools)
+        self._check_fits(payload)
+        try:
+            text_parts: list[str] = []
+            raw_tool_calls: list[dict] = []
+            final_chunk: dict[str, Any] = {}
+            with self._http_client().stream(
+                "POST", f"{self.host}/api/chat", json=payload, timeout=self.timeout_s
+            ) as resp:
+                if resp.status_code != 200:
+                    raise RuntimeError(self._describe_http_error(resp))
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    msg = chunk.get("message") or {}
+                    if msg.get("tool_calls"):
+                        raw_tool_calls.extend(msg["tool_calls"])
+                    content = msg.get("content")
+                    if content:
+                        text_parts.append(content)
+                        if not raw_tool_calls:
+                            try:
+                                on_text_chunk(content)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    if chunk.get("done"):
+                        final_chunk = chunk
+            merged = {
+                **final_chunk,
+                "message": {
+                    "role": "assistant",
+                    "content": "".join(text_parts),
+                    **({"tool_calls": raw_tool_calls} if raw_tool_calls else {}),
+                },
+            }
+            return self._to_model_response(merged)
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(
+                f"⚠️ **Ollama timed out after {self.timeout_s:.0f}s.**\n\n"
+                "Local generation over a large context can be slow, especially on "
+                "the first call while the model loads. Raise `OLLAMA_TIMEOUT_S`, or "
+                "use a smaller model."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"⚠️ **Lost connection to Ollama at {self.host}.**\n\n{exc}"
+            ) from exc
 
     def _describe_http_error(self, resp: httpx.Response) -> str:
         try:

@@ -813,6 +813,84 @@ def _sub_model(base: dict, diff: dict, owners: set[str], added_root: dict[str, s
             "in_service": {m: v for m, v in in_service.items() if m in seen}}
 
 
+def _try_direct_project(net, base: dict, diff: dict, bmap) -> bool:
+    """Fast in-memory projection for pure scalar/boolean edits on existing
+    elements (switches, renames, in_service toggles, direct load P/Q edits),
+    avoiding the double CGMES zip + pandapower.from_cim round-trip.
+
+    Returns True if applied completely and losslessly; False to fall back to
+    the full CGMES adapter projection."""
+    if diff.get("added") or diff.get("removed") or diff.get("general"):
+        return False
+    changed = diff.get("changed") or []
+    in_svc = diff.get("in_service") or {}
+    if not changed and not in_svc:
+        return True
+
+    # Verify every changed item maps cleanly and unambiguously to direct table writes.
+    ops: list[tuple[str, int, str, object]] = []
+    for ch in changed:
+        if ch.get("unset"):
+            return False
+        profile = ch.get("profile")
+        mrid = ch.get("mrid")
+        set_map = ch.get("set") or {}
+        if not set_map:
+            continue
+        hit = bmap.element(mrid)
+        if not hit:
+            return False
+        table, idx = hit
+        for prop, new_val in set_map.items():
+            if profile == EXTRAS:
+                if prop in ("override", "loaded_name", "p_mw", "q_mvar", "scaling"):
+                    val = json.loads(new_val) if isinstance(new_val, str) else new_val
+                    ops.append((table, idx, prop, val))
+                    continue
+                return False
+            if prop in ("cim:Switch.open", "cim:Switch.normalOpen") and table == "switch":
+                if isinstance(new_val, str):
+                    closed = new_val.strip().lower() not in ("true", "1")
+                else:
+                    closed = not bool(new_val)
+                ops.append((table, idx, "closed", closed))
+            elif prop == "cim:IdentifiedObject.name":
+                if new_val is None:
+                    return False
+                ops.append((table, idx, "name", str(new_val)))
+            elif prop == "cim:EnergyConsumer.p" and table == "load" and new_val is not None:
+                scaling = float(net.load.at[idx, "scaling"]) if "scaling" in net.load.columns else 1.0
+                if abs(scaling - 1.0) > 1e-9:
+                    return False
+                ops.append((table, idx, "p_mw", float(new_val)))
+            elif prop == "cim:EnergyConsumer.q" and table == "load" and new_val is not None:
+                scaling = float(net.load.at[idx, "scaling"]) if "scaling" in net.load.columns else 1.0
+                if abs(scaling - 1.0) > 1e-9:
+                    return False
+                ops.append((table, idx, "q_mvar", float(new_val)))
+            else:
+                return False
+
+    svc_ops: list[tuple[str, int, bool]] = []
+    for mrid, flag in in_svc.items():
+        hit = bmap.element(mrid)
+        if not hit:
+            return False
+        table, idx = hit
+        if "in_service" not in net[table].columns:
+            return False
+        svc_ops.append((table, idx, bool(flag)))
+
+    for table, idx, col, val in ops:
+        df = net[table]
+        if col not in df.columns:
+            _new_column(df, col, val)
+        df.at[idx, col] = _as_column(df, col, val)
+    for table, idx, flag in svc_ops:
+        net[table].at[idx, "in_service"] = flag
+    return True
+
+
 def project_onto(base_net, base: dict, diff: dict, network_id: str, name: str = "proposal"):
     """The proposal's network with the base's pandapower layout: a copy of `base_net` with the difference applied
     element by element, by mRID — an element changed takes its new values, one added is appended, one removed is
@@ -827,10 +905,12 @@ def project_onto(base_net, base: dict, diff: dict, network_id: str, name: str = 
     net = copy.deepcopy(base_net)
     if not owners:
         return net, []
+    bmap = ca.ElementMap.of(net, network_id)
+    if _try_direct_project(net, base, diff, bmap):
+        return net, []
     sub = _sub_model(base, diff, owners, added_root)
     adapter = ca.PandapowerAdapter()
     projected, pmap, notes = adapter.project(package(sub, network_id, name), network_id, partial=True)
-    bmap = ca.ElementMap.of(net, network_id)
     touched = {m for m in owners if pmap.element(m) or bmap.element(m)}
     # The same part of the model without the difference, read the same way: an element the difference changes takes
     # only the values that differ between the two readings — the rest of its row stays the base's (what the reader
@@ -915,7 +995,6 @@ def project_onto(base_net, base: dict, diff: dict, network_id: str, name: str = 
         for c, v in list(out.items()):
             if isinstance(v, tuple):
                 out[c] = base_bus(pmap.element(v[1])[1])
-        return out
         if table == "switch" and base_row:
             for c in ("bus", "element", "et"):         # what it switches is the base's (the model gives it a node)
                 out.pop(c, None)
@@ -1117,12 +1196,16 @@ def _same(old, new, column: str, table: str, idx) -> bool:
 
 
 # Columns a row the proposal adds brings even where the base's table has none: CONDUCTOR's own (its marks and
-# profile) and the OPF limits.
-_KEPT_COLUMNS = ("proposed", "profile", "profile_spec", "override", "substation_name", "loaded_name", "loaded_unit",
-                 "controllable",
-                 "min_p_mw", "max_p_mw", "min_q_mvar", "max_q_mvar", "max_loading_percent", "scale_factor",
-                 "bus_measured", "bus_moved", "_unscaled_p_mw", "_unscaled_q_mvar", "_q_from_meas", "loaded_table",
-                 "loaded_index")
+# profile, synced with cgmes_writer.CONDUCTOR_COLUMNS) and the OPF limits.
+def _kept_columns() -> tuple[str, ...]:
+    import cgmes_writer as cw
+    return tuple(dict.fromkeys((
+        *cw.CONDUCTOR_COLUMNS,
+        "controllable", "min_p_mw", "max_p_mw", "min_q_mvar", "max_q_mvar", "max_loading_percent",
+    )))
+
+
+_KEPT_COLUMNS = _kept_columns()
 
 
 
@@ -1349,8 +1432,12 @@ TRANSLATORS = {"reinforce_line": _reinforce_line, "upgrade_trafo": _upgrade_traf
                "scale": _scale, "move_element": _move_element, "set_switch": _set_switch}
 _CONTAINERS = frozenset({"Substation", "VoltageLevel", "BaseVoltage", "GeographicalRegion", "SubGeographicalRegion",
                          "EnergySchedulingType", "OperationalLimitType"})
-_TABLES = ("bus", "line", "trafo", "trafo3w", "gen", "sgen", "storage", "load", "shunt", "ext_grid", "switch", "ward",
-           "xward", "impedance", "motor", "svc", "dcline")
+try:
+    from backend import cim_utils as _cu
+except ImportError:
+    import cim_utils as _cu
+
+_TABLES = _cu.ELEMENT_TABLES
 
 
 def _snapshot(net) -> dict:

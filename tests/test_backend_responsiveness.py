@@ -54,12 +54,39 @@ def test_health_answers_during_a_scan(backend_client, slow_scan):
 
 
 def test_scans_do_not_interleave(backend_client, slow_scan):
+    """Phase 3 RWLock: concurrent read-only scans run in parallel, while a
+    mutating write waits for active reads to finish and never interleaves."""
+    # 1. Two concurrent read-only RSA scans execute concurrently (~1× SLOW, not 2× SLOW).
+    t0 = time.monotonic()
     threads = [_in_background(lambda: backend_client.post("/api/grid/rsa", json={}))[0]
                for _ in range(2)]
     for thread in threads:
         thread.join()
-    (a_start, a_end), (b_start, b_end) = sorted(slow_scan)
-    assert b_start >= a_end
+    assert len(slow_scan) == 2
+    assert time.monotonic() - t0 < SLOW * 1.8
+
+    # 2. A mutating write (`/api/assumptions`) must wait for an active read scan.
+    slow_scan.clear()
+    write_span = []
+    real_save = mb._save_assumptions
+
+    def tracked_save(*args, **kwargs):
+        write_span.append(time.monotonic())
+        return real_save(*args, **kwargs)
+
+    orig = mb._save_assumptions
+    mb._save_assumptions = tracked_save
+    try:
+        rt, ro = _in_background(lambda: backend_client.post("/api/grid/rsa", json={}))
+        time.sleep(0.2)
+        wt, wo = _in_background(lambda: backend_client.post("/api/assumptions", json={"load_power_factor": None}))
+        rt.join()
+        wt.join()
+    finally:
+        mb._save_assumptions = orig
+    assert ro["r"].status_code == 200 and wo["r"].status_code == 200
+    assert len(slow_scan) == 1 and len(write_span) == 1
+    assert write_span[0] >= slow_scan[0][1] - 0.05
 
 
 def test_a_locked_endpoint_may_call_another(backend_client):

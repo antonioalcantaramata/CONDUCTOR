@@ -145,15 +145,23 @@ def render_layer_map(network: NetworkMap, positions: dict, layer: dict, by: str,
     per_px = span / _PLOT_PX
 
     traces = []
+    # Batch edges sharing (colour, width, dash) into single Scatter traces with
+    # None separators (hundreds of traces → a handful per map).
+    edge_batches: dict[tuple[str, float, str], tuple[list, list]] = {}
     for k, edge in enumerate(network.edges):
         if edge.from_bus not in positions or edge.to_bus not in positions:
             continue
         (x0, y0), (x1, y1) = positions[edge.from_bus], positions[edge.to_bus]
         group = edges.get(k)
         colour = colours.get(group, _EDGE) if group else ("#3f3f46" if edge.kind == "ext_grid" else _EDGE)
-        traces.append(go.Scatter(x=[x0, x1], y=[y0, y1], mode="lines", hoverinfo="skip", showlegend=False,
-                                 line=dict(color=colour, width=3.2 if group else 1.4,
-                                           dash="dot" if edge.kind == "trafo" else "solid")))
+        width = 3.2 if group else 1.4
+        dash = "dot" if edge.kind == "trafo" else "solid"
+        bx, by_coords = edge_batches.setdefault((colour, width, dash), ([], []))
+        bx.extend((x0, x1, None))
+        by_coords.extend((y0, y1, None))
+    for (colour, width, dash), (bx, by_coords) in edge_batches.items():
+        traces.append(go.Scatter(x=bx, y=by_coords, mode="lines", hoverinfo="skip", showlegend=False,
+                                 line=dict(color=colour, width=width, dash=dash)))
 
     sizes, names, ranked, obstacles, hovers, slots_of = [], [], [], [], [], {}
     for slot, node in enumerate(drawn):

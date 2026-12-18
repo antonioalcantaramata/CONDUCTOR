@@ -39,6 +39,11 @@ import numpy as np
 import pandas as pd
 import pandapower as pp
 
+try:
+    from backend.timeseries_store import TimeSeriesStore
+except ImportError:
+    from timeseries_store import TimeSeriesStore
+
 _ORIGIN = datetime(2000, 1, 1)
 
 
@@ -436,20 +441,35 @@ def generate(
             [{"substation_name": "EXT_GRID", "production": 0.0, "consumption": 0.0}]
         )}
 
-    # --- Assemble measurement DataFrames ---
-    measurements: dict[str, pd.DataFrame] = {}
-    for t, ts_str in enumerate(timestamps):
-        rows = [
-            {
-                "substation_name": b.names[bus_id],
-                "production":  float(sum(cap.get(bus_id, 0.0) * alphas[shape][t]
-                                         for shape, cap in cap_by_shape.items())),
-                "consumption": float(sum(base.get(bus_id, 0.0) * load_alphas[shape][t]
-                                         for shape, base in load_by_shape.items())),
-            }
-            for bus_id in all_buses
-        ]
-        measurements[ts_str] = pd.DataFrame(rows)
+    # --- Assemble measurement DataFrames via vectorized 2D NumPy matrices ---
+    n_t = len(timestamps)
+    n_b = len(all_buses)
+    bus_names = [b.names[bus_id] for bus_id in all_buses]
+
+    if cap_by_shape:
+        cap_shapes = list(cap_by_shape.keys())
+        alpha_mat = np.column_stack([alphas[s] for s in cap_shapes])          # (T, S_gen)
+        cap_mat = np.array([[cap_by_shape[s].get(bus_id, 0.0) for bus_id in all_buses]
+                            for s in cap_shapes], dtype=np.float64)           # (S_gen, B)
+        prod_mat = alpha_mat @ cap_mat                                        # (T, B)
+    else:
+        prod_mat = np.zeros((n_t, n_b), dtype=np.float64)
+
+    if load_by_shape:
+        load_shapes_list = list(load_by_shape.keys())
+        lalpha_mat = np.column_stack([load_alphas[s] for s in load_shapes_list])  # (T, S_load)
+        load_mat = np.array([[load_by_shape[s].get(bus_id, 0.0) for bus_id in all_buses]
+                             for s in load_shapes_list], dtype=np.float64)        # (S_load, B)
+        cons_mat = lalpha_mat @ load_mat                                          # (T, B)
+    else:
+        cons_mat = np.zeros((n_t, n_b), dtype=np.float64)
+
+    measurements = TimeSeriesStore.from_matrices(
+        timestamps=timestamps,
+        substations=bus_names,
+        consumption=cons_mat,
+        production=prod_mat,
+    )
 
     return timestamps, measurements
 
@@ -520,17 +540,14 @@ def forecast(
     n_overlap = min(len(timestamps), int(round(overlap_days * steps_per_day)))
     overlap = timestamps[len(timestamps) - n_overlap:] if n_overlap else []
 
-    out: dict[str, pd.DataFrame] = {}
     if overlap:
         load_err = _ar1(len(overlap), load_error, rng)
         gen_err = _ar1(len(overlap), generation_error, rng)
-        for t, ts in enumerate(overlap):
-            df = measurements[ts].copy()
-            df["consumption"] = (df["consumption"] * (1.0 + load_err[t])).clip(lower=0.0)
-            df["production"] = (df["production"] * (1.0 + gen_err[t])).clip(lower=0.0)
-            out[ts] = df
+    else:
+        load_err = gen_err = np.empty(0, dtype=np.float64)
 
     ahead_ts: list[str] = []
+    ahead = None
     if n_days > 0 and timestamps:
         start = datetime.strptime(timestamps[-1], "%Y-%m-%d %H:%M:%S") + timedelta(minutes=resolution_min)
         ahead_ts, ahead = generate(
@@ -539,5 +556,40 @@ def forecast(
             peak_load_factor=peak_load_factor, unit_shapes=unit_shapes, stress_events=stress_events,
             load_shapes=load_shapes,
         )
+
+    # Fast 2D matrix path when both measurements and ahead are clean TimeSeriesStores
+    # sharing the same substation columns (zero per-tick DataFrame copies!).
+    if (
+        isinstance(measurements, TimeSeriesStore)
+        and measurements.is_clean_matrix
+        and (ahead is None or (isinstance(ahead, TimeSeriesStore) and ahead.is_clean_matrix))
+    ):
+        subs = measurements.substations
+        if ahead is None or ahead.substations == subs:
+            parts_c, parts_p = [], []
+            if overlap:
+                pos = [measurements._ts_to_pos[ts] for ts in overlap]
+                c_ov = np.clip(measurements._consumption[pos] * (1.0 + load_err[:, None]), 0.0, None)
+                p_ov = np.clip(measurements._production[pos] * (1.0 + gen_err[:, None]), 0.0, None)
+                parts_c.append(c_ov)
+                parts_p.append(p_ov)
+            if ahead is not None and len(ahead_ts):
+                parts_c.append(ahead._consumption)
+                parts_p.append(ahead._production)
+            all_ts = list(overlap) + ahead_ts
+            if parts_c:
+                mat_c = np.vstack(parts_c) if len(parts_c) > 1 else parts_c[0]
+                mat_p = np.vstack(parts_p) if len(parts_p) > 1 else parts_p[0]
+                return all_ts, TimeSeriesStore.from_matrices(all_ts, subs, mat_c, mat_p)
+            return [], TimeSeriesStore.from_matrices([], subs, np.empty((0, len(subs))), np.empty((0, len(subs))))
+
+    out: dict[str, pd.DataFrame] = {}
+    if overlap:
+        for t, ts in enumerate(overlap):
+            df = measurements[ts].copy()
+            df["consumption"] = (df["consumption"] * (1.0 + load_err[t])).clip(lower=0.0)
+            df["production"] = (df["production"] * (1.0 + gen_err[t])).clip(lower=0.0)
+            out[ts] = df
+    if ahead is not None:
         out.update(ahead)
     return list(overlap) + ahead_ts, out

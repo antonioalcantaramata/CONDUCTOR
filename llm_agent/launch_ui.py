@@ -261,44 +261,46 @@ def _deepseek_balance(option: cat.Option) -> float | None:
 
 _CARD_CSS = """
 <style>
-.cd-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 0.5rem; margin: 0.4rem 0 0.75rem; }
+.cd-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 0.45rem; margin: 0.45rem 0 0.6rem; }
 [data-testid="stMarkdownContainer"]:has(.cd-tiles) { margin-bottom: 0 !important; }
-.cd-tile { border: 1px solid rgba(46,49,64,0.10); border-radius: 10px; padding: 0.45rem 0.65rem; background: #fff; }
-.cd-tile .v { font-size: 1.05rem; font-weight: 650; color: #22252f; line-height: 1.25; }
-.cd-tile .k { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; color: #8a90a0; }
+.cd-tile { border: 1px solid #E3E7EF; border-radius: 9px; padding: 0.45rem 0.65rem; background: #fff; }
+.cd-tile .v { font-size: 0.98rem; font-weight: 700; color: #1F2430; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.cd-tile .k { font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.06em; color: #7A8294; margin-top: 0.08rem; }
 .cd-tile.bad .v { color: #b42318; }
-.cd-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.45rem; }
-.cd-head .name { font-weight: 650; font-size: 1.02rem; color: #22252f; }
-.cd-badge { font-size: 0.7rem; padding: 0.08rem 0.5rem; border-radius: 999px; background: rgba(26,115,232,0.10); color: #1a73e8; }
-.cd-badge.free { background: rgba(30,142,62,0.10); color: #1e8e3e; }
+.cd-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+.cd-head .name { font-weight: 700; font-size: 0.96rem; color: #1F2430; }
+.cd-badge { font-size: 0.68rem; font-weight: 600; padding: 0.08rem 0.5rem; border-radius: 999px; background: rgba(29,111,232,0.10); color: #1D6FE8; }
+.cd-badge.free { background: rgba(15,123,95,0.10); color: #0F7B5F; }
 .cd-badge.warn { background: rgba(240,170,30,0.16); color: #8a5a00; }
-.cd-model { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; color: #5c6272; }
-.cd-est { font-size: 0.82rem; color: #6b7080; line-height: 1.45; margin: -0.2rem 0 0.2rem; }
-.cd-sub { font-size: 0.82rem; color: #6b7080; margin: 0.1rem 0 0; }
-.cd-notes { display: flex; flex-direction: column; gap: 0.4rem; margin: 0.7rem 0 0.2rem; }
-.cd-note { display: flex; gap: 0.6rem; align-items: flex-start; font-size: 0.86rem; line-height: 1.45; color: #3c4152;
-           padding: 0.5rem 0.7rem; border-radius: 8px; background: #f6f7fa; border-left: 3px solid #c9ced8; }
-.cd-note .ic { font-size: 0.95rem; line-height: 1.3; }
-.cd-note b { color: #22252f; font-weight: 650; }
-.cd-note.info { background: rgba(26,115,232,0.06); border-left-color: #1a73e8; }
-.cd-note.warn { background: rgba(240,170,30,0.10); border-left-color: #e0a106; }
+.cd-model { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; color: #5c6272; }
+.cd-est { font-size: 0.8rem; color: #5c6272; line-height: 1.4; margin: 0 0 0.35rem; }
+.cd-sub { font-size: 0.8rem; color: #5c6272; margin: 0.1rem 0 0; }
+.cd-notes { display: flex; flex-direction: column; gap: 0.35rem; margin: 0.35rem 0 0.45rem; }
+.cd-note { display: flex; gap: 0.5rem; align-items: flex-start; font-size: 0.8rem; line-height: 1.42; color: #3c4152;
+           padding: 0.42rem 0.65rem; border-radius: 7px; background: #fff; border-left: 2.5px solid #cbd2df; }
+.cd-note .ic { font-size: 0.9rem; line-height: 1.3; }
+.cd-note b { color: #1F2430; font-weight: 600; }
+.cd-note.info { background: rgba(29,111,232,0.06); border-left-color: #1D6FE8; }
+.cd-note.warn { background: rgba(240,170,30,0.10); border-left-color: #d99b06; }
 .cd-note.bad { background: rgba(180,35,24,0.07); border-left-color: #b42318; }
-.cd-foot { font-size: 0.74rem; color: #8a90a0; margin-top: 0.15rem; }
-.cd-steps { border: 1px solid rgba(26,115,232,0.22); background: rgba(26,115,232,0.04); border-radius: 12px;
+.cd-foot { font-size: 0.72rem; color: #7A8294; margin: 0.25rem 0 0.1rem; line-height: 1.35; }
+.cd-steps { border: 1px solid rgba(29,111,232,0.20); background: rgba(29,111,232,0.04); border-radius: 12px;
             padding: 0.75rem 0.95rem 0.6rem; margin: 0.2rem 0 0.6rem; }
-.cd-steps .t { font-weight: 650; font-size: 0.95rem; color: #22252f; margin-bottom: 0.45rem; }
+.cd-steps .t { font-weight: 650; font-size: 0.95rem; color: #1F2430; margin-bottom: 0.45rem; }
 .cd-steps ol { margin: 0; padding-left: 0; list-style: none; counter-reset: s; }
-.cd-steps li { counter-increment: s; position: relative; padding: 0 0 0.45rem 2rem; font-size: 0.87rem;
+.cd-steps li { counter-increment: s; position: relative; padding: 0 0 0.45rem 2rem; font-size: 0.86rem;
                line-height: 1.45; color: #3c4152; }
 .cd-steps li::before { content: counter(s); position: absolute; left: 0; top: 0.05rem; width: 1.35rem; height: 1.35rem;
-                       border-radius: 50%; background: #1a73e8; color: #fff; font-size: 0.75rem; font-weight: 650;
+                       border-radius: 50%; background: #1D6FE8; color: #fff; font-size: 0.75rem; font-weight: 650;
                        display: flex; align-items: center; justify-content: center; }
-.cd-steps a { color: #1a73e8; text-decoration: none; font-weight: 600; }
-.cd-steps .note { font-size: 0.76rem; color: #8a90a0; margin-top: 0.15rem; }
-.cd-ready { display: flex; align-items: center; gap: 0.55rem; font-size: 0.88rem; color: #22252f; line-height: 1.45;
-            padding: 0.55rem 0.8rem; border-radius: 10px; border: 1px solid rgba(30,142,62,0.28); background: rgba(30,142,62,0.06); }
-.cd-ready .dot { width: 8px; height: 8px; border-radius: 50%; background: #1e8e3e; flex: none; box-shadow: 0 0 0 3px rgba(30,142,62,0.15); }
-.cd-ready code { font-size: 0.8rem; background: rgba(46,49,64,0.06); padding: 0.05rem 0.3rem; border-radius: 4px; }
+.cd-steps a { color: #1D6FE8; text-decoration: none; font-weight: 600; }
+.cd-steps .note { font-size: 0.76rem; color: #7A8294; margin-top: 0.15rem; }
+.cd-ready { display: flex; align-items: center; justify-content: center; gap: 0.55rem; font-size: 0.85rem;
+            color: #1F2430; line-height: 1.4; padding: 0.5rem 0.85rem; border-radius: 10px;
+            border: 1px solid rgba(15,123,95,0.22); background: rgba(15,123,95,0.06); }
+.cd-ready .dot { width: 8px; height: 8px; border-radius: 50%; background: #0F7B5F; flex: none;
+                 box-shadow: 0 0 0 3px rgba(15,123,95,0.16); }
+.cd-ready code { font-size: 0.79rem; background: rgba(46,49,64,0.07); padding: 0.06rem 0.32rem; border-radius: 4px; }
 </style>
 """
 
@@ -401,8 +403,7 @@ def info_card(option: cat.Option, model_id: str | None, choices: dict | None = N
                     f"</span>{tier_badge}{extra_badges}{model_html}</div>{sub}"
                     f"<div class='cd-tiles'>{''.join(tiles)}</div>"
                     f"<div class='cd-est'>{_html.escape(est_text).replace('$', '&#36;')}</div>"
-                    f"<div class='cd-notes'>{''.join(notes)}</div>"
-                    "<div style='height:16px'></div>", unsafe_allow_html=True)
+                    f"<div class='cd-notes'>{''.join(notes)}</div>", unsafe_allow_html=True)
 
         rows = [("Every request carries", f"~{overhead:,} tokens (system prompt and tool schemas; approximate)"),
                 ("Calls per question", f"~{calls:g}" + (" (measured on this machine)" if usage.load_store().get("turns")

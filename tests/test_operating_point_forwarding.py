@@ -175,6 +175,14 @@ class TestBackendSubCalls:
         root = pathlib.Path(__file__).resolve().parent.parent
         return ast.parse((root / "backend" / "main_backend.py").read_text(encoding="utf-8"))
 
+    @staticmethod
+    def _schemas_tree():
+        import ast
+        import pathlib
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+        return ast.parse((root / "backend" / "schemas.py").read_text(encoding="utf-8"))
+
     # Sanctioned exceptions: (enclosing function, request model).
     #
     # `compute_historical_risk` builds one GridRequest as a template and
@@ -189,9 +197,10 @@ class TestBackendSubCalls:
         import ast
 
         tree = self._backend_tree()
+        schemas_tree = self._schemas_tree()
 
         timeseries_models = {
-            node.name for node in ast.walk(tree)
+            node.name for node in (*ast.walk(tree), *ast.walk(schemas_tree))
             if isinstance(node, ast.ClassDef)
             and any(isinstance(b, ast.Name) and b.id == "_TimeseriesRequest" for b in node.bases)
         }

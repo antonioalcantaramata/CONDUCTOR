@@ -173,3 +173,39 @@ class LLMProvider(Protocol):
     # to the session log. Not part of the required contract — `name` and
     # `model` above are enough to attribute a turn — so implementations may
     # leave it out. See `describe_provider`.
+    # Optional: `stream_chat(messages, tools, system, on_event=None, on_text_chunk=None)`
+    # streams text deltas to `on_text_chunk` while returning the full `ModelResponse`.
+
+
+def call_provider(
+    provider: Any,
+    messages: list[dict],
+    tools: list,
+    system: str,
+    on_event: Callable[[str, dict], None] | None = None,
+    on_text_chunk: Callable[[str], None] | None = None,
+) -> ModelResponse:
+    """Invoke `provider.stream_chat` when streaming is requested and supported,
+    falling back seamlessly to `provider.chat`."""
+    if on_text_chunk is not None:
+        streamer = getattr(provider, "stream_chat", None)
+        if callable(streamer):
+            return streamer(
+                messages=messages,
+                tools=tools,
+                system=system,
+                on_event=on_event,
+                on_text_chunk=on_text_chunk,
+            )
+    response = provider.chat(
+        messages=messages,
+        tools=tools,
+        system=system,
+        on_event=on_event,
+    )
+    if on_text_chunk is not None and not response.wants_tools and response.text:
+        try:
+            on_text_chunk(response.text)
+        except Exception:  # noqa: BLE001
+            pass
+    return response

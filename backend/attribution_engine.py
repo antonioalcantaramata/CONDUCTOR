@@ -40,8 +40,11 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pandapower as pp
 from pandapower.powerflow import LoadflowNotConverged
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 
 from element_names import bus_display_name, line_display_name, trafo_display_name
 
@@ -559,6 +562,221 @@ def _recommended_action(violation: dict, drivers: list[dict], setpoint_levers: l
     }
 
 
+def _jacobian_sensitivities(
+    net,
+    violations: list[dict],
+    sources: list[dict],
+) -> dict[int, dict[int, dict]] | None:
+    """Analytical AC sensitivity calculation via adjoint sparse solve on `net._ppc`.
+
+    Computes d(vm_pu)/d(P,Q) and d(loading_percent)/d(P,Q) for every violated
+    element and every source with a single sparse LU factorization of J^T and
+    one triangular solve per violation — 0 extra AC power flows.
+
+    Returns None (triggering finite-difference fallback) if `net._ppc` is
+    unavailable, ZIP loads / distributed slack are active, or the Jacobian is
+    singular.
+    """
+    from pandapower.pypower.bustypes import bustypes
+    from pandapower.pypower.dSbus_dV import dSbus_dV
+
+    ppc_root = getattr(net, "_ppc", None)
+    lookups = getattr(net, "_pd2ppc_lookups", None)
+    if not ppc_root or not lookups or "internal" not in ppc_root:
+        return None
+    opts = getattr(net, "_options", None) or {}
+    if opts.get("distributed_slack") or opts.get("enforce_q_lims"):
+        return None
+    # Constant-current/impedance loads alter dS/dV relative to pure Ybus Jacobian; fall back to FD.
+    if len(net.load):
+        for col in ("const_z_percent", "const_i_percent"):
+            if col in net.load.columns and (net.load[col].fillna(0.0).abs() > 1e-9).any():
+                return None
+
+    ppc = ppc_root["internal"]
+    Ybus, Yf, Yt, V = ppc.get("Ybus"), ppc.get("Yf"), ppc.get("Yt"), ppc.get("V")
+    if Ybus is None or Yf is None or Yt is None or V is None:
+        return None
+
+    try:
+        base_mva = float(ppc["baseMVA"])
+        ref, pv, pq = bustypes(ppc["bus"], ppc["gen"])
+        pvpq = np.r_[pv, pq]
+        npvpq, npq = len(pvpq), len(pq)
+        if npvpq + npq == 0:
+            return {i: {} for i in range(len(violations))}
+
+        dS_dVm, dS_dVa = dSbus_dV(Ybus, V)
+        J11 = dS_dVa[pvpq, :][:, pvpq].real
+        J12 = dS_dVm[pvpq, :][:, pq].real
+        J21 = dS_dVa[pq, :][:, pvpq].imag
+        J22 = dS_dVm[pq, :][:, pq].imag
+        J_T = sp.bmat([[J11, J12], [J21, J22]], format="csc").T.tocsc()
+        lu_T = spla.splu(J_T)
+    except Exception:  # noqa: BLE001
+        return None
+
+    pvpq_pos = {int(b): k for k, b in enumerate(pvpq)}
+    pq_pos = {int(b): k for k, b in enumerate(pq)}
+
+    bus_lookup = lookups.get("bus")
+    if bus_lookup is None:
+        return None
+    ppc_bus_ids = ppc["bus"][:, 0].astype(int)
+    ppc2int = {int(b): i for i, b in enumerate(ppc_bus_ids)}
+
+    def pp_bus_to_int(pp_b: int) -> int | None:
+        if pp_b < 0 or pp_b >= len(bus_lookup):
+            return None
+        return ppc2int.get(int(bus_lookup[pp_b]))
+
+    # Branch mapping: pandapower table + idx -> internal ppc branch row index.
+    branch_lookups = lookups.get("branch") or {}
+    br_status = ppc_root["branch"][:, 10].astype(bool)
+    br_cumsum = np.cumsum(br_status) - 1
+
+    def pp_branch_to_int(kind: str, pp_idx: int) -> int | None:
+        span = branch_lookups.get(kind)
+        if span is None:
+            return None
+        f_br, _t_br = span
+        df = getattr(net, kind)
+        try:
+            pos = int(df.index.get_loc(pp_idx))
+        except (KeyError, TypeError, ValueError):
+            return None
+        br_ppc = f_br + pos
+        if br_ppc < 0 or br_ppc >= len(br_status) or not br_status[br_ppc]:
+            return None
+        return int(br_cumsum[br_ppc])
+
+    # Precompute source bus mapping, sign (+1 for gen/sgen, -1 for load), scaling, and whether Q applies.
+    src_meta: list[tuple[int, int | None, float, bool, bool]] = []
+    for s_i, source in enumerate(sources):
+        frame = getattr(net, source["table"])
+        idx = source["index"]
+        b_pp = source.get("bus")
+        b_int = pp_bus_to_int(int(b_pp)) if b_pp is not None else None
+        sign = -1.0 if source["table"] == "load" else 1.0
+        scale = 1.0
+        if "scaling" in frame.columns:
+            raw_sc = frame.at[idx, "scaling"]
+            if raw_sc is not None and raw_sc == raw_sc:
+                scale = float(raw_sc)
+        has_p = "p_mw" in frame.columns
+        has_q = "q_mvar" in frame.columns
+        src_meta.append((s_i, b_int, sign * scale, has_p, has_q))
+
+    If = Yf.dot(V)
+    It = Yt.dot(V)
+    V_abs = np.abs(V)
+    V_unit = np.where(V_abs > 1e-12, V / np.where(V_abs > 1e-12, V_abs, 1.0), 0.0 + 0.0j)
+    trafo_loading_mode = opts.get("trafo_loading", "current")
+
+    sensitivities: dict[int, dict[int, dict]] = {i: {} for i in range(len(violations))}
+
+    for v_i, v in enumerate(violations):
+        grad = np.zeros(npvpq + npq, dtype=np.float64)
+        kind = v["kind"]
+        if kind == "bus":
+            b_int = pp_bus_to_int(int(v["index"]))
+            if b_int is None:
+                return None
+            if b_int in pq_pos:
+                grad[npvpq + pq_pos[b_int]] = 1.0
+            else:
+                # PV or slack bus: zero sensitivity to all injections.
+                for s_i, _b, _sc, has_p, has_q in src_meta:
+                    entry = {}
+                    if has_p:
+                        entry["d_per_mw"] = 0.0
+                    if has_q:
+                        entry["d_per_mvar"] = 0.0
+                    if entry:
+                        sensitivities[v_i][s_i] = entry
+                continue
+        elif kind in ("line", "trafo"):
+            int_br = pp_branch_to_int(kind, int(v["index"]))
+            if int_br is None:
+                return None
+            load_pct = float(v["value"])
+            if kind == "trafo" and trafo_loading_mode == "power":
+                # |S_f| = |V_f * conj(I_f)|, |S_t| = |V_t * conj(I_t)|
+                f_b = int(ppc["branch"][int_br, 0])
+                t_b = int(ppc["branch"][int_br, 1])
+                sf = V[f_b] * np.conj(If[int_br])
+                st = V[t_b] * np.conj(It[int_br])
+                if abs(sf) >= abs(st):
+                    end_bus, row, I_val, S_val = f_b, Yf.getrow(int_br), If[int_br], sf
+                else:
+                    end_bus, row, I_val, S_val = t_b, Yt.getrow(int_br), It[int_br], st
+                s_mag = abs(S_val)
+                if s_mag < 1e-12:
+                    return None
+                c = load_pct / s_mag
+                # dS/dx = dV_e/dx * conj(I) + V_e * conj(dI/dx)
+                dI_dVa = 1j * row.data * V[row.indices]
+                dI_dVm = row.data * V_unit[row.indices]
+                dS_dVa = V[end_bus] * np.conj(dI_dVa)
+                dS_dVm = V[end_bus] * np.conj(dI_dVm)
+                for col, dsa, dsm in zip(row.indices, dS_dVa, dS_dVm):
+                    col_i = int(col)
+                    if col_i in pvpq_pos:
+                        grad[pvpq_pos[col_i]] += c * float(np.real(np.conj(S_val) * dsa)) / s_mag
+                    if col_i in pq_pos:
+                        grad[npvpq + pq_pos[col_i]] += c * float(np.real(np.conj(S_val) * dsm)) / s_mag
+                # Plus direct derivative of V[end_bus] * conj(I_val)
+                dSe_dVa = 1j * V[end_bus] * np.conj(I_val)
+                dSe_dVm = V_unit[end_bus] * np.conj(I_val)
+                if end_bus in pvpq_pos:
+                    grad[pvpq_pos[end_bus]] += c * float(np.real(np.conj(S_val) * dSe_dVa)) / s_mag
+                if end_bus in pq_pos:
+                    grad[npvpq + pq_pos[end_bus]] += c * float(np.real(np.conj(S_val) * dSe_dVm)) / s_mag
+            else:
+                i_f, i_t = If[int_br], It[int_br]
+                if abs(i_f) >= abs(i_t):
+                    row, I_val = Yf.getrow(int_br), i_f
+                else:
+                    row, I_val = Yt.getrow(int_br), i_t
+                i_mag = abs(I_val)
+                if i_mag < 1e-12:
+                    return None
+                c = load_pct / i_mag
+                dI_dVa = 1j * row.data * V[row.indices]
+                dI_dVm = row.data * V_unit[row.indices]
+                dmag_dVa = c * np.real(np.conj(I_val) * dI_dVa) / i_mag
+                dmag_dVm = c * np.real(np.conj(I_val) * dI_dVm) / i_mag
+                for col, dv_a, dv_m in zip(row.indices, dmag_dVa, dmag_dVm):
+                    col_i = int(col)
+                    if col_i in pvpq_pos:
+                        grad[pvpq_pos[col_i]] += float(dv_a)
+                    if col_i in pq_pos:
+                        grad[npvpq + pq_pos[col_i]] += float(dv_m)
+        else:
+            return None
+
+        try:
+            adj = lu_T.solve(grad) / base_mva
+        except Exception:  # noqa: BLE001
+            return None
+
+        if not np.all(np.isfinite(adj)):
+            return None
+
+        for s_i, b_int, factor, has_p, has_q in src_meta:
+            entry = {}
+            if has_p:
+                dp = float(adj[pvpq_pos[b_int]]) * factor if (b_int is not None and b_int in pvpq_pos) else 0.0
+                entry["d_per_mw"] = dp
+            if has_q:
+                dq = float(adj[npvpq + pq_pos[b_int]]) * factor if (b_int is not None and b_int in pq_pos) else 0.0
+                entry["d_per_mvar"] = dq
+            if entry:
+                sensitivities[v_i][s_i] = entry
+
+    return sensitivities
+
+
 def attribute_violations(
     net,
     timestamp: str,
@@ -571,9 +789,15 @@ def attribute_violations(
     top_n_sources: int | None = 20,
     top_n_drivers: int = 5,
     min_controllable: int = 2,
+    use_jacobian: bool = True,
 ) -> dict:
     """
     Rank the injections driving each violated element at one operating point.
+
+    Uses analytical AC Jacobian adjoint sensitivities from the converged base
+    power flow (`net._ppc`) when available (0 extra AC power flows for injection
+    sensitivities), falling back automatically to finite-difference perturbation
+    when needed. Setpoint levers are always verified by full AC power flows.
 
     Returns a structured result; never raises on non-convergence, which is
     reported in the payload instead so the agent can explain it.
@@ -594,31 +818,40 @@ def attribute_violations(
     controlled = _voltage_controlled_buses(net)
 
     # sensitivities[violation_index][source_index] = (d_per_mw, d_per_mvar)
-    sensitivities: dict[int, dict[int, dict]] = {i: {} for i in range(len(violations))}
     non_converged: list[str] = []
     power_flows = 1
+    used_jacobian = False
 
-    for s_i, source in enumerate(sources):
-        frame = getattr(net, source["table"])
-        idx = source["index"]
+    sensitivities = _jacobian_sensitivities(net, violations, sources) if use_jacobian else None
+    if sensitivities is not None:
+        used_jacobian = True
+    else:
+        sensitivities = {i: {} for i in range(len(violations))}
+        for s_i, source in enumerate(sources):
+            frame = getattr(net, source["table"])
+            idx = source["index"]
 
-        for column, delta, key in (("p_mw", delta_mw, "d_per_mw"),
-                                   ("q_mvar", delta_mvar, "d_per_mvar")):
-            if column not in frame.columns:
-                continue
-            original = frame.at[idx, column]
-            frame.at[idx, column] = original + delta
-            ok = _safe_runpp(net)
-            power_flows += 1
+            for column, delta, key in (("p_mw", delta_mw, "d_per_mw"),
+                                       ("q_mvar", delta_mvar, "d_per_mvar")):
+                if column not in frame.columns:
+                    continue
+                original = frame.at[idx, column]
+                frame.at[idx, column] = original + delta
+                ok = _safe_runpp(net)
+                power_flows += 1
 
-            if ok:
-                moved = _measure(net, violations)
-                for v_i, (before, after) in enumerate(zip(base_values, moved)):
-                    sensitivities[v_i].setdefault(s_i, {})[key] = (after - before) / delta
-            elif source["source"] not in non_converged:
-                non_converged.append(source["source"])
+                if ok:
+                    moved = _measure(net, violations)
+                    for v_i, (before, after) in enumerate(zip(base_values, moved)):
+                        sensitivities[v_i].setdefault(s_i, {})[key] = (after - before) / delta
+                elif source["source"] not in non_converged:
+                    non_converged.append(source["source"])
 
-            frame.at[idx, column] = original
+                frame.at[idx, column] = original
+
+        # Restore the base solution after finite-difference perturbations.
+        _safe_runpp(net)
+        power_flows += 1
 
     # Each voltage-controlling unit's set-point, for the voltage violations:
     # setpoint_sens[violation_index][gen index] = d(vm) / d(set-point).
@@ -639,10 +872,10 @@ def attribute_violations(
                 for v_i in voltage_violations:
                     setpoint_sens[v_i][idx] = (moved[v_i] - base_values[v_i]) / DEFAULT_DELTA_VM
             net.gen.at[idx, "vm_pu"] = unit["setpoint"]
+        if units:
+            _safe_runpp(net)
+            setpoint_flows += 1
 
-    # Restore the base solution so the caller sees an unperturbed network.
-    _safe_runpp(net)
-    power_flows += 1
     before = {v["element"] for v in violations}
 
     reported = []
@@ -768,7 +1001,10 @@ def attribute_violations(
     return {
         "timestamp": timestamp,
         "converged": True,
-        "method": "numerical perturbation of the validated power flow",
+        "method": (
+            "analytical AC Jacobian adjoint sensitivities of the validated power flow"
+            if used_jacobian else "numerical perturbation of the validated power flow"
+        ),
         "delta_mw": delta_mw,
         "delta_mvar": delta_mvar,
         "n_sources_tested": len(sources),
