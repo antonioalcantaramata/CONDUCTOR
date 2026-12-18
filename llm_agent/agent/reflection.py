@@ -94,6 +94,7 @@ from .provenance import (
     is_plausible_nearest,
     subject_names,
 )
+from .turn_analysis import TurnAnalysisContext
 
 # ---------------------------------------------------------------------------
 # Modes
@@ -214,7 +215,12 @@ class Reflection(NamedTuple):
 # ---------------------------------------------------------------------------
 
 
-def check_draft(draft: str, record: dict) -> tuple[tuple[ClaimVerdict, ...], ProvenanceReport]:
+def check_draft(
+    draft: str,
+    record: dict,
+    *,
+    ctx: TurnAnalysisContext | None = None,
+) -> tuple[tuple[ClaimVerdict, ...], ProvenanceReport]:
     """Grade a draft answer against the evidence the turn has produced so far.
 
     `record` carries the same fields the session log holds — `tool_results`,
@@ -222,12 +228,15 @@ def check_draft(draft: str, record: dict) -> tuple[tuple[ClaimVerdict, ...], Pro
     the offline grader assembles it. Same matcher, same sources, same verdicts;
     the only difference is that this runs before the answer is delivered.
     """
-    report = check_answer(
-        answer_to_check(draft or "", record.get("tool_calls") or ()),
-        collect_sources(record),
-        subjects=subject_names(record),
-        ignore_names=digit_element_names(record),
-    )
+    if ctx is not None and ctx.answer == (draft or ""):
+        report = ctx.provenance_report
+    else:
+        report = check_answer(
+            answer_to_check(draft or "", record.get("tool_calls") or ()),
+            collect_sources(record),
+            subjects=subject_names(record),
+            ignore_names=digit_element_names(record),
+        )
     findings = tuple(v for v in report.verdicts if v.status in _SURFACED)
     return findings, report
 
@@ -244,10 +253,11 @@ def check_all(draft: str, record: dict) -> tuple[tuple[ClaimVerdict, ...],
     of its own: the evaluation compares the two checks against each other, and
     that is easier when neither can only be run through the other.
     """
-    findings, report = check_draft(draft, record)
-    conflicts = tuple(check_characterisation(draft or "", record)) \
+    ctx = TurnAnalysisContext.build(record, answer=draft or "")
+    findings, report = check_draft(draft, record, ctx=ctx)
+    conflicts = tuple(check_characterisation(draft or "", record, ctx=ctx)) \
         + tuple(check_study_claims(draft or "", record)) \
-        + tuple(overstated_claims(draft or "", record)) \
+        + tuple(overstated_claims(draft or "", record, ctx=ctx)) \
         + tuple(_investigation_issues(draft or "", record)) \
         + tuple(_entity_issues(draft or "", record))
     gaps = () if is_clarifying_question(draft or "", record.get("tool_calls") or ()) else \

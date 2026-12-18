@@ -34,7 +34,6 @@ import json
 import math
 import re
 import threading
-import uuid
 
 import pandas as pd
 
@@ -347,12 +346,15 @@ def substations(net, cim=None) -> tuple[dict, str]:
 # Switches, feeders and substations as CIM has them
 # ---------------------------------------------------------------------------
 
-# pandapower's switch types as the CIM Switch subclasses they are (aligned with cgmes_writer & pandapower).
-_SWITCH_CLASS = {"CB": "Breaker", "LBS": "LoadBreakSwitch", "LS": "Switch", "DS": "Disconnector"}
+try:
+    from backend import cim_utils as _cu
+except ImportError:
+    import cim_utils as _cu
+
+# pandapower's switch types as the CIM Switch subclasses they are (single source of truth in cim_utils).
+_SWITCH_CLASS = _cu.SWITCH_CLASS
 # CIM's Switch subclasses (IEC 61970-301), as a CIM import's `origin_class` names them.
-_CIM_SWITCHES = frozenset({"Switch", "Breaker", "Disconnector", "LoadBreakSwitch", "Fuse", "Jumper",
-                           "GroundDisconnector", "Recloser", "Sectionaliser", "ProtectedSwitch",
-                           "DisconnectingCircuitBreaker", "Cut"})
+_CIM_SWITCHES = frozenset(_cu.SWITCH_CLASSES)
 _FEEDER_RULE = ("inferred from the topology as switched now: the first line after the last transformer on the "
                 "route from the external grid; only where the voltage level is radial")
 
@@ -567,14 +569,14 @@ def value_provenance(net, rows, *, dataset: str = "measurements", moment: str | 
 # Identifiers (CIM mRID)
 # ---------------------------------------------------------------------------
 
-_MRID_NS = uuid.UUID("6f1c2a3e-1d7b-5c4e-9a8f-0c0d0c7a0b11")      # CONDUCTOR's namespace for derived mRIDs
+_MRID_NS = _cu.MRID_NS
 
 
 def mrid(network_id: str, kind: str, key) -> str:
     """A stable identifier for an element: derived from the network's identity,
     the element's kind and its key as loaded — the same across renames and
     restarts, different between networks."""
-    return str(uuid.uuid5(_MRID_NS, f"{network_id}|{kind}|{key}"))
+    return _cu.derived_mrid(network_id, kind, key)
 
 
 def row_mrids(net, table: str, network_id: str) -> dict[int, str]:

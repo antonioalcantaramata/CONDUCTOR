@@ -179,11 +179,52 @@ def bench_backend() -> dict:
     return out
 
 
+def bench_phase3() -> dict:
+    import copy
+    from concurrent.futures import ThreadPoolExecutor
+
+    import pandapower.networks as pn
+    from fastapi.testclient import TestClient
+
+    import main_backend as mb
+    from backend import cim_changes as cc
+    from backend import data_quality as dq
+    from backend import synthetic_timeseries as synth
+
+    net = pn.create_cigre_network_mv(with_der="all")
+    t_gen, (_, store) = _timeit(lambda: synth.generate(net, n_days=31, resolution_min=15, seed=42))
+    t_qual, _ = _timeit(lambda: dq.quality(store))
+
+    base = cc.statements(net, "cigre")
+    net_mod = copy.deepcopy(net)
+    sw_idx = int(net_mod.switch.index[0])
+    net_mod.switch.at[sw_idx, "closed"] = not bool(net_mod.switch.at[sw_idx, "closed"])
+    diff = cc.difference(base, cc.statements(net_mod, "cigre"))
+    t_proj, _ = _timeit(lambda: cc.project_onto(net, base, diff, "cigre"))
+
+    client = TestClient(mb.app)
+    client.post("/api/scenario", json={"name": "ieee30"})
+
+    def _one_rsa(_i):
+        r = client.post("/api/grid/rsa", json={})
+        assert r.status_code == 200
+        return r.json()
+
+    t_par, _ = _timeit(lambda: list(ThreadPoolExecutor(max_workers=4).map(_one_rsa, range(4))))
+    return {
+        "synthetic_31d_2976ticks_ms": round(t_gen * 1000, 2),
+        "data_quality_31d_2976ticks_ms": round(t_qual * 1000, 2),
+        "cim_direct_project_onto_ms": round(t_proj * 1000, 2),
+        "concurrent_4x_rsa_ms": round(t_par * 1000, 2),
+    }
+
+
 def main() -> None:
     report = {
         "prompt_and_schemas": bench_prompt_and_schemas(),
         "map_batching": bench_map_batching(),
         "backend": bench_backend(),
+        "phase3": bench_phase3(),
     }
     print(json.dumps(report, indent=2))
 

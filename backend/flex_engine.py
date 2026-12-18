@@ -822,6 +822,263 @@ def reactive_power_balance_rule(m, bus_idx):
     return expr
 
 
+def _finite_float(val, default: float) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _active_bus_indices(net) -> list[int]:
+    """Electrically active bus indices, always retaining external-grid buses."""
+    if "in_service" in net.bus.columns:
+        bus_indices = [int(i) for i in net.bus.index if bool(net.bus.at[i, "in_service"])]
+    else:
+        bus_indices = [int(i) for i in net.bus.index]
+    for _sb in net.ext_grid["bus"].tolist() if "bus" in net.ext_grid.columns else []:
+        _sb_i = int(_sb)
+        if _sb_i not in bus_indices:
+            bus_indices.append(_sb_i)
+    return bus_indices
+
+
+def _base_voltage_maps(net, net_base) -> tuple[dict[int, float], dict[int, float]]:
+    """Base-case voltage magnitude (p.u.) and angle (rad) per bus, falling back
+    cleanly to `net_base` or flat start when a power flow did not converge."""
+    slack_bus_vm_default = {}
+    slack_bus_va_default = {}
+    if not net.ext_grid.empty:
+        for _, erow in net.ext_grid.iterrows():
+            sb = int(erow["bus"])
+            slack_bus_vm_default[sb] = _finite_float(erow.get("vm_pu"), 1.0)
+            slack_bus_va_default[sb] = _finite_float(erow.get("va_degree"), 0.0)
+
+    vm_pu_map: dict[int, float] = {}
+    va_rad_map: dict[int, float] = {}
+    has_res_bus = hasattr(net, "res_bus") and not net.res_bus.empty
+    has_base_res_bus = hasattr(net_base, "res_bus") and not net_base.res_bus.empty
+
+    for idx in net.bus.index:
+        b = int(idx)
+        vm_raw = net.res_bus.at[idx, "vm_pu"] if (has_res_bus and idx in net.res_bus.index) else float("nan")
+        va_raw = net.res_bus.at[idx, "va_degree"] if (has_res_bus and idx in net.res_bus.index) else float("nan")
+        vm = _finite_float(vm_raw, float("nan"))
+        va_deg = _finite_float(va_raw, float("nan"))
+        if not math.isfinite(vm) and has_base_res_bus and idx in net_base.res_bus.index:
+            vm = _finite_float(net_base.res_bus.at[idx, "vm_pu"], float("nan"))
+        if not math.isfinite(va_deg) and has_base_res_bus and idx in net_base.res_bus.index:
+            va_deg = _finite_float(net_base.res_bus.at[idx, "va_degree"], float("nan"))
+        vm_pu_map[b] = vm if math.isfinite(vm) else slack_bus_vm_default.get(b, 1.0)
+        va_rad_map[b] = math.radians(va_deg if math.isfinite(va_deg) else slack_bus_va_default.get(b, 0.0))
+    return vm_pu_map, va_rad_map
+
+
+def _prepare_generator_data(
+    net,
+    pg_max_overrides: dict | None = None,
+    pg_min_overrides: dict | None = None,
+    missing_substation=None,
+) -> dict:
+    """Collect active `sgen` + `gen` units, base P/Q, condenser Q limits, and P bounds."""
+    def _sgen_name(row, idx) -> str:
+        key_col = "substation_name" if "substation_name" in net.sgen.columns else "name"
+        raw = row.get(key_col, None)
+        s = str(raw).strip() if raw is not None else ""
+        return s if s else f"sgen_{idx}"
+
+    def _gen_name(row, idx) -> str:
+        raw = row.get("name", None)
+        s = str(raw).strip() if raw is not None else ""
+        return s if s else f"Gen_bus{int(row.get('bus', idx))}"
+
+    gen_name_list: list = []
+    P_base_data: dict = {}
+    Q_base_data: dict = {}
+    gen_bus_map: dict = {}
+    condenser_q_max: dict = {}
+    condenser_q_min: dict = {}
+    true_condensers: set = set()
+
+    if not net.sgen.empty:
+        for idx, row in net.sgen.iterrows():
+            if not _unit_in_service(net, row):
+                continue
+            name = _sgen_name(row, idx)
+            gen_name_list.append(name)
+            scale = _finite_float(row.get("scaling"), 1.0)
+            row_p = _finite_float(row.get("p_mw"), 0.0) * scale
+            row_q = _finite_float(row.get("q_mvar"), 0.0) * scale
+            res_p = (_finite_float(net.res_sgen.at[idx, "p_mw"], row_p)
+                     if (not net.res_sgen.empty and idx in net.res_sgen.index) else row_p)
+            res_q = (_finite_float(net.res_sgen.at[idx, "q_mvar"], row_q)
+                     if (not net.res_sgen.empty and idx in net.res_sgen.index) else row_q)
+            P_base_data[name] = res_p
+            Q_base_data[name] = res_q
+            gen_bus_map[name] = int(row["bus"])
+
+    if not net.gen.empty:
+        for idx, row in net.gen.iterrows():
+            if not _unit_in_service(net, row):
+                continue
+            name = _gen_name(row, idx)
+            if name in gen_name_list:
+                continue
+            gen_name_list.append(name)
+            scale = _finite_float(row.get("scaling"), 1.0)
+            row_p = _finite_float(row.get("p_mw"), 0.0) * scale
+            row_q = _finite_float(row.get("q_mvar"), 0.0) * scale
+            res_p = (_finite_float(net.res_gen.at[idx, "p_mw"], row_p)
+                     if (not net.res_gen.empty and idx in net.res_gen.index) else row_p)
+            res_q = (_finite_float(net.res_gen.at[idx, "q_mvar"], row_q)
+                     if (not net.res_gen.empty and idx in net.res_gen.index) else row_q)
+            mxq = _finite_float(row.get("max_q_mvar", 50.0), 50.0)
+            mnq = _finite_float(row.get("min_q_mvar", -50.0), -50.0)
+            condenser_q_max[name] = mxq
+            condenser_q_min[name] = mnq
+            if _is_condenser(row):
+                true_condensers.add(name)
+            res_q = max(mnq, min(mxq, float(res_q)))
+            P_base_data[name] = float(res_p)
+            Q_base_data[name] = float(res_q)
+            gen_bus_map[name] = int(row["bus"])
+
+    _pg_max_all = _extract_pg_max(net)
+    Pg_max_data = {g: _pg_max_all.get(g, 0.001) for g in gen_name_list}
+    Pg_min_data = {g: 0.0 for g in gen_name_list}
+
+    for g in true_condensers:
+        Pg_max_data[g] = 0.0
+    for g in _fixed_output_units(net) & set(gen_name_list):
+        Pg_min_data[g] = Pg_max_data[g] = P_base_data[g]
+
+    if missing_substation:
+        _to_remove = [missing_substation] if isinstance(missing_substation, str) else list(missing_substation)
+        for _sub in _to_remove:
+            Pg_max_data.pop(_sub, None)
+            Pg_min_data.pop(_sub, None)
+
+    if pg_max_overrides:
+        Pg_max_data.update(pg_max_overrides)
+    if pg_min_overrides:
+        Pg_min_data.update(pg_min_overrides)
+
+    return {
+        "names": gen_name_list,
+        "P_base": P_base_data,
+        "Q_base": Q_base_data,
+        "gen_bus": gen_bus_map,
+        "Pg_min": Pg_min_data,
+        "Pg_max": Pg_max_data,
+        "condenser_q_max": condenser_q_max,
+        "condenser_q_min": condenser_q_min,
+    }
+
+
+def _attach_generator_components(model: ConcreteModel, gen_data: dict, min_power_factor: float) -> None:
+    """Attach generator sets, parameters, Pg_new/Qg_new vars, PF cone, and condenser Q bounds."""
+    gen_name_list = gen_data["names"]
+    P_base_data = gen_data["P_base"]
+    Q_base_data = gen_data["Q_base"]
+    Pg_min_data = gen_data["Pg_min"]
+    Pg_max_data = gen_data["Pg_max"]
+    condenser_q_max = gen_data["condenser_q_max"]
+    condenser_q_min = gen_data["condenser_q_min"]
+
+    model.G = Set(initialize=gen_name_list)
+    model.Pg_base = Param(model.G, initialize=P_base_data)
+    model.Pg_min = Param(model.G, initialize=Pg_min_data)
+    model.Pg_max = Param(model.G, initialize=Pg_max_data)
+    model.Qg_base = Param(model.G, initialize=Q_base_data)
+    model.gen_bus = Param(model.G, initialize=gen_data["gen_bus"])
+
+    model.Pg_new = Var(
+        model.G,
+        bounds=lambda m, g: (m.Pg_min[g], m.Pg_max[g]),
+        initialize=lambda m, g: min(max(P_base_data[g], Pg_min_data[g]), Pg_max_data[g]),
+    )
+    model.Qg_new = Var(model.G, initialize=Q_base_data)
+
+    tan_phi = math.tan(math.acos(min_power_factor))
+    model.tan_phi_sq = Param(initialize=tan_phi ** 2)
+
+    cond_gens = [g for g in gen_name_list if g in condenser_q_max]
+    pf_gens = [g for g in gen_name_list if g not in set(cond_gens)]
+    model.PF_set = Set(initialize=pf_gens)
+    model.PF_cone = Constraint(model.PF_set, rule=lambda m, g: m.Qg_new[g] ** 2 <= m.tan_phi_sq * m.Pg_new[g] ** 2)
+    if cond_gens:
+        model.CondSet = Set(initialize=cond_gens)
+        model.Qg_cond_max = Param(model.CondSet, initialize={g: condenser_q_max[g] for g in cond_gens})
+        model.Qg_cond_min = Param(model.CondSet, initialize={g: condenser_q_min[g] for g in cond_gens})
+        model.QgCondUpper = Constraint(model.CondSet, rule=lambda m, g: m.Qg_new[g] <= m.Qg_cond_max[g])
+        model.QgCondLower = Constraint(model.CondSet, rule=lambda m, g: m.Qg_new[g] >= m.Qg_cond_min[g])
+
+
+def _attach_shunts_and_ext_names(model: ConcreteModel, net, net_base) -> tuple[list[str], dict, dict]:
+    """Attach shunt parameters/fixed demand and sanitise external grid names & bounds."""
+    shunt_name_list, shunt_bus_map, shunt_P_nom, shunt_Q_nom = _shunt_data(net)
+    model.fixed_demand = _fixed_demand(net)
+    model.S = Set(initialize=shunt_name_list)
+    model.shunt_bus = Param(model.S, initialize=shunt_bus_map)
+    model.Qs_nom = Param(model.S, initialize=shunt_Q_nom)
+    model.Ps_nom = Param(model.S, initialize=shunt_P_nom)
+
+    _raw_names = net.ext_grid["name"].tolist()
+    ext_grid_name_list = [
+        (n if (isinstance(n, str) and n.strip()) else f"ExtGrid_{i}")
+        for i, n in enumerate(_raw_names)
+    ]
+    net.ext_grid = net.ext_grid.copy()
+    net.ext_grid["name"] = ext_grid_name_list
+    net_base.ext_grid = net_base.ext_grid.copy()
+    net_base.ext_grid["name"] = ext_grid_name_list
+
+    ext_grid_bus_map = dict(zip(ext_grid_name_list, net_base.ext_grid["bus"]))
+    pext_lo, pext_hi = _exchange_bounds(net, ext_grid_name_list)
+    model.Ext = Set(initialize=ext_grid_name_list)
+    model.ext_bus = Param(model.Ext, initialize=ext_grid_bus_map)
+    return ext_grid_name_list, pext_lo, pext_hi
+
+
+def _attach_branch_admittances(
+    model: ConcreteModel,
+    net,
+    Yff_r,
+    Yff_i,
+    Yft_r,
+    Yft_i,
+    branch_to_trafo,
+) -> dict:
+    """Attach `Branches`, neutral-tap admittance Params, and current rating Params."""
+    branch_data = _branch_current_data(net)
+    branches_list = list(branch_data.keys())
+    model.Branches = Set(initialize=branches_list, dimen=2)
+
+    yff_r_init, yff_i_init, yft_r_init, yft_i_init = {}, {}, {}, {}
+    for (i, j) in branches_list:
+        t_key = _neutral_tap(net, branch_to_trafo[(i, j)]) if (i, j) in branch_to_trafo else 1
+        yff_r_init[(i, j)] = float(Yff_r[(i, j), t_key])
+        yff_i_init[(i, j)] = float(Yff_i[(i, j), t_key])
+        yft_r_init[(i, j)] = float(Yft_r[(i, j), t_key])
+        yft_i_init[(i, j)] = float(Yft_i[(i, j), t_key])
+
+    model.Yff_real_used = Param(model.Branches, initialize=yff_r_init)
+    model.Yff_imag_used = Param(model.Branches, initialize=yff_i_init)
+    model.Yft_real_used = Param(model.Branches, initialize=yft_r_init)
+    model.Yft_imag_used = Param(model.Branches, initialize=yft_i_init)
+    model.Ibase_from_kA = Param(
+        model.Branches,
+        initialize={(i, j): branch_data[(i, j)]["Ibase_from_kA"] for (i, j) in branches_list},
+        within=Reals,
+    )
+    model.I_from_max = Param(
+        model.Branches,
+        initialize={(i, j): branch_data[(i, j)]["I_from_max"] for (i, j) in branches_list},
+        within=Reals,
+    )
+    return branch_data
+
+
 def build_opf_model(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, trafo_ranges, trafo_defaults, branch_to_trafo,
                     missing_substation=None, opf_vm_lower: float = 0.95, opf_vm_upper: float = 1.05,
                     lambda_p: float = 0.01, lambda_q: float = 0.001,
@@ -837,71 +1094,11 @@ def build_opf_model(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, trafo_range
 
     Callers that assemble composite problems (SCOPF, multi-period planning) can build
     sub-blocks directly without paying 1–2 throwaway IPOPT solves per contingency/tick."""
-
-    
-    # -------------------------
-    # Step 1: Create Pyomo model
-    # -------------------------
     model = ConcreteModel()
-    # The admittances are per-unit on the network's own base, so flows convert
-    # to MW / Mvar by it — not by a hard-coded 100 MVA (code review 2.10).
     model.Sbase = Param(initialize=float(net.sn_mva))
-    
-    # -------------------------
-    # Step 2: Define bus set
-    # -------------------------
-    # Model only electrically active buses. Uploaded/custom networks can carry
-    # auxiliary offline buses (in_service=False) that have no branch equations
-    # and would otherwise yield uninitialized variables.
-    if "in_service" in net.bus.columns:
-        bus_indices = [int(i) for i in net.bus.index if bool(net.bus.at[i, "in_service"])]
-    else:
-        bus_indices = [int(i) for i in net.bus.index]
-    # Always keep slack bus in the model set.
-    for _sb in net.ext_grid["bus"].tolist() if "bus" in net.ext_grid.columns else []:
-        _sb_i = int(_sb)
-        if _sb_i not in bus_indices:
-            bus_indices.append(_sb_i)
-    # Create a Pyomo set of buses
-    model.B = Set(initialize=bus_indices)
-    
-    # -------------------------
-    # Step 3: Store base-case results from power flow (falling back cleanly to
-    # net_base or flat start when the post-contingency power flow did not
-    # converge, so NaN values never poison Pyomo Params/Vars or crash IPOPT).
-    # -------------------------
-    def _finite_float(val, default: float) -> float:
-        try:
-            f = float(val)
-            return f if math.isfinite(f) else default
-        except (TypeError, ValueError):
-            return default
+    model.B = Set(initialize=_active_bus_indices(net))
 
-    slack_bus_vm_default = {}
-    slack_bus_va_default = {}
-    if not net.ext_grid.empty:
-        for _, erow in net.ext_grid.iterrows():
-            sb = int(erow["bus"])
-            slack_bus_vm_default[sb] = _finite_float(erow.get("vm_pu"), 1.0)
-            slack_bus_va_default[sb] = _finite_float(erow.get("va_degree"), 0.0)
-
-    vm_pu_map = {}   # voltage magnitudes (p.u.)
-    va_rad_map = {}  # voltage angles (radians)
-    has_res_bus = hasattr(net, "res_bus") and not net.res_bus.empty
-    has_base_res_bus = hasattr(net_base, "res_bus") and not net_base.res_bus.empty
-
-    for idx in net.bus.index:
-        b = int(idx)
-        vm_raw = net.res_bus.at[idx, 'vm_pu'] if (has_res_bus and idx in net.res_bus.index) else float("nan")
-        va_raw = net.res_bus.at[idx, 'va_degree'] if (has_res_bus and idx in net.res_bus.index) else float("nan")
-        vm = _finite_float(vm_raw, float("nan"))
-        va_deg = _finite_float(va_raw, float("nan"))
-        if not math.isfinite(vm) and has_base_res_bus and idx in net_base.res_bus.index:
-            vm = _finite_float(net_base.res_bus.at[idx, 'vm_pu'], float("nan"))
-        if not math.isfinite(va_deg) and has_base_res_bus and idx in net_base.res_bus.index:
-            va_deg = _finite_float(net_base.res_bus.at[idx, 'va_degree'], float("nan"))
-        vm_pu_map[b] = vm if math.isfinite(vm) else slack_bus_vm_default.get(b, 1.0)
-        va_rad_map[b] = math.radians(va_deg if math.isfinite(va_deg) else slack_bus_va_default.get(b, 0.0))
+    vm_pu_map, va_rad_map = _base_voltage_maps(net, net_base)
     
     # -------------------------
     # Step 4: Voltage magnitude and angle variables
@@ -1009,301 +1206,35 @@ def build_opf_model(net, net_base, Yff_r, Yff_i, Yft_r, Yft_i, TAPS, trafo_range
             model.Pshed[l].fix(0.0)
 
     
-    # -------------------------
-    # Step 8: Prepare generator data  (T1+T2: merged net.sgen + net.gen)
-    # -------------------------
-
-    def _sgen_name(row, idx) -> str:
-        key_col = "substation_name" if "substation_name" in net.sgen.columns else "name"
-        raw = row.get(key_col, None)
-        s = str(raw).strip() if raw is not None else ""
-        return s if s else f"sgen_{idx}"
-
-    def _gen_name(row, idx) -> str:
-        raw = row.get("name", None)
-        s = str(raw).strip() if raw is not None else ""
-        return s if s else f"Gen_bus{int(row.get('bus', idx))}"
-
-    gen_name_list: list = []
-    P_base_data:   dict = {}
-    Q_base_data:   dict = {}
-    gen_bus_map:   dict = {}
-
-    # --- Static generators (measured renewables / IEEE sgen) ---
-    if not net.sgen.empty:
-        for idx, row in net.sgen.iterrows():
-            if not _unit_in_service(net, row):
-                continue  # out of service, or on an out-of-service bus (review 2.9)
-            name = _sgen_name(row, idx)
-            gen_name_list.append(name)
-            scale = _finite_float(row.get("scaling"), 1.0)
-            row_p = _finite_float(row.get("p_mw"), 0.0) * scale
-            row_q = _finite_float(row.get("q_mvar"), 0.0) * scale
-            res_p = _finite_float(net.res_sgen.at[idx, "p_mw"], row_p) if (not net.res_sgen.empty and idx in net.res_sgen.index) else row_p
-            res_q = _finite_float(net.res_sgen.at[idx, "q_mvar"], row_q) if (not net.res_sgen.empty and idx in net.res_sgen.index) else row_q
-            P_base_data[name] = res_p
-            Q_base_data[name] = res_q
-            gen_bus_map[name]  = int(row["bus"])
-
-    # --- Controllable generators (IEEE net.gen; absent in measured substation profiles) ---
-    condenser_q_max: dict = {}
-    true_condensers: set = set()
-    condenser_q_min: dict = {}
-    if not net.gen.empty:
-        for idx, row in net.gen.iterrows():
-            if not _unit_in_service(net, row):
-                continue  # out of service, or on an out-of-service bus (review 2.9)
-            name = _gen_name(row, idx)
-            if name in gen_name_list:
-                continue  # avoid double-counting
-            gen_name_list.append(name)
-            scale = _finite_float(row.get("scaling"), 1.0)
-            row_p = _finite_float(row.get("p_mw"), 0.0) * scale
-            row_q = _finite_float(row.get("q_mvar"), 0.0) * scale
-            res_p = _finite_float(net.res_gen.at[idx, "p_mw"], row_p) if (not net.res_gen.empty and idx in net.res_gen.index) else row_p
-            res_q = _finite_float(net.res_gen.at[idx, "q_mvar"], row_q) if (not net.res_gen.empty and idx in net.res_gen.index) else row_q
-            # Collect Q limits before storing the base Q so we can clip it.
-            # pandapower runpp does NOT enforce Q limits for PV buses, so the raw
-            # power-flow Q can exceed Qmax for synchronous condensers.  Clipping
-            # here gives a physically meaningful baseline in the dispatch charts.
-            try:
-                mxq = float(row.get("max_q_mvar", 50.0))
-                mxq = mxq if not math.isnan(mxq) else 50.0
-            except (TypeError, ValueError):
-                mxq = 50.0
-            try:
-                mnq = float(row.get("min_q_mvar", -50.0))
-                mnq = mnq if not math.isnan(mnq) else -50.0
-            except (TypeError, ValueError):
-                mnq = -50.0
-            condenser_q_max[name] = mxq
-            condenser_q_min[name] = mnq
-            if _is_condenser(row):
-                true_condensers.add(name)
-            # Clip base Q to declared limits.
-            res_q = max(mnq, min(mxq, float(res_q)))
-            P_base_data[name] = float(res_p)
-            Q_base_data[name] = float(res_q)
-            gen_bus_map[name]  = int(row["bus"])
-
-    # Build Pg_max from the network object (replaces hardcoded profile-specific limits)
-    _pg_max_all = _extract_pg_max(net)
-    Pg_max_data = {g: _pg_max_all.get(g, 0.001) for g in gen_name_list}
-    Pg_min_data = {g: 0.0 for g in gen_name_list}
-
-    # Synchronous condensers produce zero active power — fix Pg at 0. Only
-    # units without active-power capacity: every `net.gen` row used to be
-    # pinned to 0 MW, so a real generator kept as `gen` (an upload with
-    # convert_gen_to_sgen off) could never move (code review 2.7).
-    for g in true_condensers:
-        Pg_max_data[g] = 0.0
-    # Units the operator marked not dispatchable keep their output (a study's
-    # own overrides below still win).
-    for g in _fixed_output_units(net) & set(gen_name_list):
-        Pg_min_data[g] = Pg_max_data[g] = P_base_data[g]
-
-    if missing_substation:
-        _to_remove = [missing_substation] if isinstance(missing_substation, str) else list(missing_substation)
-        for _sub in _to_remove:
-            Pg_max_data.pop(_sub, None)
-            Pg_min_data.pop(_sub, None)
-
-    # Apply per-substation overrides from the API request (if provided)
-    if pg_max_overrides:
-        Pg_max_data.update(pg_max_overrides)
-    if pg_min_overrides:
-        Pg_min_data.update(pg_min_overrides)
-    
-    # -------------------------
-    # Step 9: Define generator set and parameters in Pyomo
-    # -------------------------
-    
-    # Set of generators
-    model.G = Set(initialize=gen_name_list)
-    
-    # Parameters: base values and limits
-    model.Pg_base = Param(model.G, initialize=P_base_data)   # Base active power
-    model.Pg_min = Param(model.G, initialize=Pg_min_data)    # Minimum active power
-    model.Pg_max = Param(model.G, initialize=Pg_max_data)    # Maximum active power
-    model.Qg_base = Param(model.G, initialize=Q_base_data)   # Base reactive power
-    model.gen_bus = Param(model.G, initialize=gen_bus_map)   # Generator → bus mapping
-    
-    # -------------------------
-    # Step 10: Define decision variables
-    # -------------------------
-    
-    # Active power bounds depend on generator-specific min/max
-    def pg_bounds_rule(m, g):
-        return (m.Pg_min[g], m.Pg_max[g])
-    
-    # Decision variables: optimized generator outputs (initialized from base power flow
-    # so callers that assemble composite models via build_opf_model without running Fold 1
-    # have valid starting values for every variable).
-    model.Pg_new = Var(
-        model.G,
-        bounds=pg_bounds_rule,
-        initialize=lambda m, g: min(max(P_base_data[g], Pg_min_data[g]), Pg_max_data[g]),
-    )  # Active power (MW)
-
-    ### New code fro Qg_new
-    ###################################################
-    # Reactive power variable (no bounds here)
-    model.Qg_new = Var(model.G, initialize=Q_base_data)
-    # The power-flow operating point, kept for `diagnose_infeasible`: its
-    # re-solves start here, not from wherever a failed solve stopped.
+    # Generators, shunts, external grid, and branch admittances (shared with scenario OPF).
+    gen_data = _prepare_generator_data(net, pg_max_overrides, pg_min_overrides, missing_substation)
+    _attach_generator_components(model, gen_data, min_power_factor)
     model._diagnosis_start = {
         "V": dict(vm_pu_map), "theta": dict(va_rad_map),
-        "Pg": dict(P_base_data), "Qg": dict(Q_base_data),
+        "Pg": dict(gen_data["P_base"]), "Qg": dict(gen_data["Q_base"]),
     }
 
-    # -------------------------
-    # PF coupling parameters
-    # -------------------------
-    PF_min = min_power_factor
-    tan_phi = math.tan(math.acos(PF_min))
-    tan_phi_sq = tan_phi ** 2
-    model.tan_phi_sq = Param(initialize=tan_phi_sq)
-
-    # -------------------------
-    # PF constraint: Q^2 <= tan^2(phi) * P^2  — applied only to real generators.
-    # Synchronous condensers (Pg_max < 1 MW) are excluded: the cone would force Q=0
-    # because their P is fixed at 0, removing all reactive voltage support.
-    # Instead they get explicit Q-limit constraints from their net.gen data.
-    # -------------------------
-    # Every unit gets a reactive limit: condensers their own Q range, every
-    # other unit the power-factor cone. A unit under 1 MW that is not a
-    # condenser used to get neither, and could supply unlimited Q (review 2.8).
-    # A voltage-controlled unit (`net.gen`: a condenser, or a generator the
-    # operator keeps on voltage control) has its own reactive range; it used
-    # to get the cone whenever it had active power, unlike the real machine.
-    cond_gens = [g for g in gen_name_list if g in condenser_q_max]
-    pf_gens   = [g for g in gen_name_list if g not in set(cond_gens)]
-
-    model.PF_set = Set(initialize=pf_gens)
-    def pf_cone(m, g):
-        return m.Qg_new[g] ** 2 <= m.tan_phi_sq * m.Pg_new[g] ** 2
-    model.PF_cone = Constraint(model.PF_set, rule=pf_cone)
-
-    # Q-limit constraints for synchronous condensers
-    if cond_gens:
-        model.CondSet = Set(initialize=cond_gens)
-        model.Qg_cond_max = Param(model.CondSet, initialize={g: condenser_q_max[g] for g in cond_gens})
-        model.Qg_cond_min = Param(model.CondSet, initialize={g: condenser_q_min[g] for g in cond_gens})
-        model.QgCondUpper = Constraint(model.CondSet, rule=lambda m, g: m.Qg_new[g] <= m.Qg_cond_max[g])
-        model.QgCondLower = Constraint(model.CondSet, rule=lambda m, g: m.Qg_new[g] >= m.Qg_cond_min[g])
-    
-
-    
-    # Nominal shunt P and Q at 1 p.u. (the solved values scale with V², as in
-    # pandapower); one entry per shunt index (see _shunt_data).
-    shunt_name_list, shunt_bus_map, shunt_P_nom, shunt_Q_nom = _shunt_data(net)
-    model.fixed_demand = _fixed_demand(net)    # storage, held at its set-point
-    
-    model.S = Set(initialize=shunt_name_list)
-    model.shunt_bus = Param(model.S, initialize=shunt_bus_map)
-    model.Qs_nom = Param(model.S, initialize=shunt_Q_nom)   # nominal Q (Mvar at V=1.0)
-    model.Ps_nom = Param(model.S, initialize=shunt_P_nom)   # nominal P (MW at V=1.0), if any
-
-    
-    # ---------------------------------------------------
-    # Step 3: Extract external grid data from pandapower
-    # ---------------------------------------------------
-
-    # List of external grid names — sanitise NaN (MATPOWER has no names) to "ExtGrid_0" etc.
-    _raw_names = net.ext_grid['name'].tolist()
-    ext_grid_name_list = [
-        (n if (isinstance(n, str) and n.strip()) else f"ExtGrid_{i}")
-        for i, n in enumerate(_raw_names)
-    ]
-    # Keep the sanitised names in the DataFrame so all downstream dicts stay consistent.
-    net.ext_grid = net.ext_grid.copy()
-    net.ext_grid['name'] = ext_grid_name_list
-    net_base.ext_grid = net_base.ext_grid.copy()
-    net_base.ext_grid['name'] = ext_grid_name_list
-
-    # Dictionaries: name -> active/reactive power from the moment's power flow
+    ext_grid_name_list, _pext_lo_map, _pext_hi_map = _attach_shunts_and_ext_names(model, net, net_base)
     _ext_res = net.res_ext_grid if _has_results(net.res_ext_grid) else net_base.res_ext_grid
     ext_grid_data_p = {
-        e: _finite_float(v, 0.0) for e, v in zip(ext_grid_name_list, _ext_res['p_mw'])
+        e: _finite_float(v, 0.0) for e, v in zip(ext_grid_name_list, _ext_res["p_mw"])
     } if len(_ext_res) else {e: 0.0 for e in ext_grid_name_list}
     ext_grid_data_q = {
-        e: _finite_float(v, 0.0) for e, v in zip(ext_grid_name_list, _ext_res['q_mvar'])
+        e: _finite_float(v, 0.0) for e, v in zip(ext_grid_name_list, _ext_res["q_mvar"])
     } if len(_ext_res) else {e: 0.0 for e in ext_grid_name_list}
 
-    # Mapping: external grid name -> bus index
-    ext_grid_bus_map = dict(zip(ext_grid_name_list, net_base.ext_grid['bus']))
-
-    _pext_lo_map, _pext_hi_map = _exchange_bounds(net, ext_grid_name_list)
-
-    def Pext_bounds_rule(m, e):
-        return (_pext_lo_map.get(e, -200.0), _pext_hi_map.get(e, 200.0))
-
-    def Qext_bounds_rule(m, e):
-        return (-200.0, 200.0)
-        
-    # Set of all external grids
-    model.Ext = Set(initialize=ext_grid_name_list)
-    
-    # Param: map ext_grid name -> bus
-    model.ext_bus = Param(model.Ext, initialize=ext_grid_bus_map)
-    
-    model.Pext = Var(model.Ext, bounds=Pext_bounds_rule, initialize=ext_grid_data_p)
-    model.Qext = Var(model.Ext, bounds=Qext_bounds_rule, initialize=ext_grid_data_q)
-    # The connection's own capacity: an exchange cap applied later may tighten
-    # it, never loosen it (main_backend._cap_exchange).
-    model._ext_capacity = {e: ((_pext_lo_map.get(e, -200.0), _pext_hi_map.get(e, 200.0)), (-200.0, 200.0))
-                           for e in ext_grid_name_list}
-    # Fixed active and reactive injections (MW / Mvar)
-    #model.Pext = Param(model.Ext, initialize=ext_grid_data_p)
-    #model.Qext = Param(model.Ext, initialize=ext_grid_data_q)
-
-        
-    # Branch current base and limits (lines + transformers)
-    branch_data = _branch_current_data(net)
-        
-    
-    # ============================================================
-    # --- Fixed transformer taps: set admittances from defaults ---
-    # ============================================================
-    # Use the same branches_list you created earlier (branch_data.keys()).
-    branches_list = list(branch_data.keys())
-    model.Branches = Set(initialize=branches_list, dimen=2)
-
-    # Immutable admittance parameters (replaces 4*|Branches| fixed Var objects)
-    yff_r_init: dict = {}
-    yff_i_init: dict = {}
-    yft_r_init: dict = {}
-    yft_i_init: dict = {}
-    for (i, j) in branches_list:
-        if (i, j) in branch_to_trafo:
-            trafo_idx = branch_to_trafo[(i, j)]
-            t_key = _neutral_tap(net, trafo_idx)
-        else:
-            t_key = 1
-        yff_r_init[(i, j)] = float(Yff_r[(i, j), t_key])
-        yff_i_init[(i, j)] = float(Yff_i[(i, j), t_key])
-        yft_r_init[(i, j)] = float(Yft_r[(i, j), t_key])
-        yft_i_init[(i, j)] = float(Yft_i[(i, j), t_key])
-
-    model.Yff_real_used = Param(model.Branches, initialize=yff_r_init)
-    model.Yff_imag_used = Param(model.Branches, initialize=yff_i_init)
-    model.Yft_real_used = Param(model.Branches, initialize=yft_r_init)
-    model.Yft_imag_used = Param(model.Branches, initialize=yft_i_init)
-
-    # ============================================================
-    # --- 8. Branch current parameters (lines + trafos) ---
-    # ============================================================
-    model.Ibase_from_kA = Param(
-        model.Branches,
-        initialize={(i, j): branch_data[(i, j)]['Ibase_from_kA'] for (i, j) in branches_list},
-        within=Reals
+    model.Pext = Var(
+        model.Ext,
+        bounds=lambda m, e: (_pext_lo_map.get(e, -200.0), _pext_hi_map.get(e, 200.0)),
+        initialize=ext_grid_data_p,
     )
+    model.Qext = Var(model.Ext, bounds=lambda m, e: (-200.0, 200.0), initialize=ext_grid_data_q)
+    model._ext_capacity = {
+        e: ((_pext_lo_map.get(e, -200.0), _pext_hi_map.get(e, 200.0)), (-200.0, 200.0))
+        for e in ext_grid_name_list
+    }
 
-    model.I_from_max = Param(
-        model.Branches,
-        initialize={(i, j): branch_data[(i, j)]['I_from_max'] for (i, j) in branches_list},
-        within=Reals
-    )
+    _attach_branch_admittances(model, net, Yff_r, Yff_i, Yft_r, Yft_i, branch_to_trafo)
 
     _attach_bus_adjacency(model)
     model.active_balance = Constraint(model.B, rule=active_power_balance_rule)
@@ -1819,30 +1750,12 @@ def scenario_optimization_model_base(
       a scenario budget (sum z <= frac*K) to stay compatible with IPOPT.
     """
     model = ConcreteModel()
-    # The admittances are per-unit on the network's own base, so flows convert
-    # to MW / Mvar by it — not by a hard-coded 100 MVA (code review 2.10).
     model.Sbase = Param(initialize=float(net.sn_mva))
-
-    # Core index sets.
-    if "in_service" in net.bus.columns:
-        bus_indices = [int(i) for i in net.bus.index if bool(net.bus.at[i, "in_service"])]
-    else:
-        bus_indices = [int(i) for i in net.bus.index]
-    for _sb in net.ext_grid["bus"].tolist() if "bus" in net.ext_grid.columns else []:
-        _sb_i = int(_sb)
-        if _sb_i not in bus_indices:
-            bus_indices.append(_sb_i)
-    model.B = Set(initialize=bus_indices)
+    model.B = Set(initialize=_active_bus_indices(net))
     K = max(1, len(load_multipliers))
     model.K = Set(initialize=list(range(K)))
 
-    # Base solved state for initialization.
-    vm_pu_map = {}
-    va_rad_map = {}
-    for idx in net.bus.index:
-        b = int(idx)
-        vm_pu_map[b] = float(net.res_bus.at[idx, 'vm_pu'])
-        va_rad_map[b] = math.radians(float(net.res_bus.at[idx, 'va_degree']))
+    vm_pu_map, va_rad_map = _base_voltage_maps(net, net_base)
 
     # Loads, one entry per load index (see _load_data).
     load_name_list, load_data_p, load_data_q, load_bus_map = _load_data(net)
@@ -1851,167 +1764,23 @@ def scenario_optimization_model_base(
     model.Ql0 = Param(model.L, initialize=load_data_q)
     model.load_bus = Param(model.L, initialize=load_bus_map)
 
-    # Generator naming conventions (must match optimization_model_base).
-    def _sgen_name(row, idx) -> str:
-        key_col = "substation_name" if "substation_name" in net.sgen.columns else "name"
-        raw = row.get(key_col, None)
-        s = str(raw).strip() if raw is not None else ""
-        return s if s else f"sgen_{idx}"
+    # Generators, shunts, external grid, and branch admittances (shared with build_opf_model).
+    gen_data = _prepare_generator_data(net, pg_max_overrides, pg_min_overrides)
+    gen_name_list = gen_data["names"]
+    P_base_data = gen_data["P_base"]
+    Q_base_data = gen_data["Q_base"]
+    Pg_max_data = gen_data["Pg_max"]
+    _attach_generator_components(model, gen_data, min_power_factor)
 
-    def _gen_name(row, idx) -> str:
-        raw = row.get("name", None)
-        s = str(raw).strip() if raw is not None else ""
-        return s if s else f"Gen_bus{int(row.get('bus', idx))}"
-
-    gen_name_list = []
-    P_base_data = {}
-    Q_base_data = {}
-    gen_bus_map = {}
-    condenser_q_max = {}
-    true_condensers: set = set()
-    condenser_q_min = {}
-
-    if not net.sgen.empty:
-        for idx, row in net.sgen.iterrows():
-            if not _unit_in_service(net, row):
-                continue  # out of service, or on an out-of-service bus (review 2.9)
-            name = _sgen_name(row, idx)
-            gen_name_list.append(name)
-            res_p = net.res_sgen.at[idx, "p_mw"] if (not net.res_sgen.empty and idx in net.res_sgen.index) else float(row.get("p_mw", 0.0))
-            res_q = net.res_sgen.at[idx, "q_mvar"] if (not net.res_sgen.empty and idx in net.res_sgen.index) else float(row.get("q_mvar", 0.0))
-            P_base_data[name] = float(res_p)
-            Q_base_data[name] = float(res_q)
-            gen_bus_map[name] = int(row["bus"])
-
-    if not net.gen.empty:
-        for idx, row in net.gen.iterrows():
-            if not _unit_in_service(net, row):
-                continue  # out of service, or on an out-of-service bus (review 2.9)
-            name = _gen_name(row, idx)
-            if name in gen_name_list:
-                continue
-            gen_name_list.append(name)
-            res_p = net.res_gen.at[idx, "p_mw"] if (not net.res_gen.empty and idx in net.res_gen.index) else float(row.get("p_mw", 0.0))
-            res_q = net.res_gen.at[idx, "q_mvar"] if (not net.res_gen.empty and idx in net.res_gen.index) else float(row.get("q_mvar", 0.0))
-            try:
-                mxq = float(row.get("max_q_mvar", 50.0))
-                mxq = mxq if not math.isnan(mxq) else 50.0
-            except (TypeError, ValueError):
-                mxq = 50.0
-            try:
-                mnq = float(row.get("min_q_mvar", -50.0))
-                mnq = mnq if not math.isnan(mnq) else -50.0
-            except (TypeError, ValueError):
-                mnq = -50.0
-            condenser_q_max[name] = mxq
-            condenser_q_min[name] = mnq
-            if _is_condenser(row):
-                true_condensers.add(name)
-            res_q = max(mnq, min(mxq, float(res_q)))
-            P_base_data[name] = float(res_p)
-            Q_base_data[name] = float(res_q)
-            gen_bus_map[name] = int(row["bus"])
-
-    _pg_max_all = _extract_pg_max(net)
-    Pg_max_data = {g: _pg_max_all.get(g, 0.001) for g in gen_name_list}
-    Pg_min_data = {g: 0.0 for g in gen_name_list}
-
-    for g in true_condensers:
-        Pg_max_data[g] = 0.0
-    for g in _fixed_output_units(net) & set(gen_name_list):
-        Pg_min_data[g] = Pg_max_data[g] = P_base_data[g]
-
-    if pg_max_overrides:
-        Pg_max_data.update(pg_max_overrides)
-    if pg_min_overrides:
-        Pg_min_data.update(pg_min_overrides)
-
-    model.G = Set(initialize=gen_name_list)
-    model.Pg_base = Param(model.G, initialize=P_base_data)
-    model.Pg_min = Param(model.G, initialize=Pg_min_data)
-    model.Pg_max = Param(model.G, initialize=Pg_max_data)
-    model.Qg_base = Param(model.G, initialize=Q_base_data)
-    model.gen_bus = Param(model.G, initialize=gen_bus_map)
-
-    # Shared first-stage decisions.
-    def pg_bounds_rule(m, g):
-        return (m.Pg_min[g], m.Pg_max[g])
-    model.Pg_new = Var(model.G, bounds=pg_bounds_rule)
-    model.Qg_new = Var(model.G)
-
-    PF_min = min_power_factor
-    tan_phi = math.tan(math.acos(PF_min))
-    model.tan_phi_sq = Param(initialize=tan_phi ** 2)
-    cond_gens = [g for g in gen_name_list if g in condenser_q_max]   # own range (see the base model)
-    pf_gens = [g for g in gen_name_list if g not in set(cond_gens)]  # review 2.8
-    model.PF_set = Set(initialize=pf_gens)
-    model.PF_cone = Constraint(model.PF_set, rule=lambda m, g: m.Qg_new[g] ** 2 <= m.tan_phi_sq * m.Pg_new[g] ** 2)
-    if cond_gens:
-        model.CondSet = Set(initialize=cond_gens)
-        model.Qg_cond_max = Param(model.CondSet, initialize={g: condenser_q_max[g] for g in cond_gens})
-        model.Qg_cond_min = Param(model.CondSet, initialize={g: condenser_q_min[g] for g in cond_gens})
-        model.QgCondUpper = Constraint(model.CondSet, rule=lambda m, g: m.Qg_new[g] <= m.Qg_cond_max[g])
-        model.QgCondLower = Constraint(model.CondSet, rule=lambda m, g: m.Qg_new[g] >= m.Qg_cond_min[g])
-
-    # Shunts.
-    shunt_name_list, shunt_bus_map, shunt_P_nom, shunt_Q_nom = _shunt_data(net)
-    model.fixed_demand = _fixed_demand(net)    # storage, held at its set-point
-    model.S = Set(initialize=shunt_name_list)
-    model.shunt_bus = Param(model.S, initialize=shunt_bus_map)
-    model.Qs_nom = Param(model.S, initialize=shunt_Q_nom)
-    model.Ps_nom = Param(model.S, initialize=shunt_P_nom)
-
-    # External grid.
-    _raw_names = net.ext_grid['name'].tolist()
-    ext_grid_name_list = [
-        (n if (isinstance(n, str) and n.strip()) else f"ExtGrid_{i}")
-        for i, n in enumerate(_raw_names)
-    ]
-    net.ext_grid = net.ext_grid.copy()
-    net.ext_grid['name'] = ext_grid_name_list
-    net_base.ext_grid = net_base.ext_grid.copy()
-    net_base.ext_grid['name'] = ext_grid_name_list
-
-    ext_grid_bus_map = dict(zip(ext_grid_name_list, net_base.ext_grid['bus']))
-    _pext_lo_map, _pext_hi_map = _exchange_bounds(net, ext_grid_name_list)
-
-    model.Ext = Set(initialize=ext_grid_name_list)
-    model.ext_bus = Param(model.Ext, initialize=ext_grid_bus_map)
+    ext_grid_name_list, _pext_lo_map, _pext_hi_map = _attach_shunts_and_ext_names(model, net, net_base)
     if max_slack_mw is not None:
-        # The study's exchange cap, within the connection's own capacity.
         cap = abs(float(max_slack_mw))
         _pext_lo_map = {e: max(_pext_lo_map.get(e, -200.0), -cap) for e in ext_grid_name_list}
         _pext_hi_map = {e: min(_pext_hi_map.get(e, 200.0), cap) for e in ext_grid_name_list}
     model.Pext = Var(model.Ext, model.K, bounds=lambda m, e, k: (_pext_lo_map.get(e, -200.0), _pext_hi_map.get(e, 200.0)))
     model.Qext = Var(model.Ext, model.K, bounds=lambda m, e, k: (-200.0, 200.0))
 
-    # Branch and admittance data.
-    branch_data = _branch_current_data(net)
-    branches_list = list(branch_data.keys())
-    model.Branches = Set(initialize=branches_list, dimen=2)
-
-    # Fixed admittance values by branch.
-    Yff_real_used = {}
-    Yff_imag_used = {}
-    Yft_real_used = {}
-    Yft_imag_used = {}
-    for (i, j) in branches_list:
-        if (i, j) in branch_to_trafo:
-            trafo_idx = branch_to_trafo[(i, j)]
-            t_default = _neutral_tap(net, trafo_idx)
-        else:
-            t_default = 1
-        Yff_real_used[(i, j)] = float(Yff_r[(i, j), t_default])
-        Yff_imag_used[(i, j)] = float(Yff_i[(i, j), t_default])
-        Yft_real_used[(i, j)] = float(Yft_r[(i, j), t_default])
-        Yft_imag_used[(i, j)] = float(Yft_i[(i, j), t_default])
-
-    model.Yff_real_used = Param(model.Branches, initialize=Yff_real_used)
-    model.Yff_imag_used = Param(model.Branches, initialize=Yff_imag_used)
-    model.Yft_real_used = Param(model.Branches, initialize=Yft_real_used)
-    model.Yft_imag_used = Param(model.Branches, initialize=Yft_imag_used)
-    model.Ibase_from_kA = Param(model.Branches, initialize={(i, j): branch_data[(i, j)]['Ibase_from_kA'] for (i, j) in branches_list}, within=Reals)
-    model.I_from_max = Param(model.Branches, initialize={(i, j): branch_data[(i, j)]['I_from_max'] for (i, j) in branches_list}, within=Reals)
+    _attach_branch_admittances(model, net, Yff_r, Yff_i, Yft_r, Yft_i, branch_to_trafo)
 
     # Scenario uncertainty parameters.
     model.load_mult = Param(model.K, initialize={k: float(load_multipliers[k]) for k in range(K)})

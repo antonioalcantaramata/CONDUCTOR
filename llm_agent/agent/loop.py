@@ -663,6 +663,7 @@ def run_agent_turn(
                         for _, tname, _, kw in planned_jobs:
                             if on_event:
                                 on_event("tool_start", {"name": tname, "args": kw})
+                        t_batch = time.perf_counter()
                         with ThreadPoolExecutor(max_workers=min(8, len(planned_jobs))) as pool:
                             futs = [
                                 (idx, pool.submit(contextvars.copy_context().run, _exec_parallel, tfn, kw))
@@ -670,6 +671,7 @@ def run_agent_turn(
                             ]
                             for idx, fut in futs:
                                 parallel_prefetched[idx] = fut.result()
+                        timing["studies_s"] += time.perf_counter() - t_batch
 
                 for idx, call in enumerate(batch_calls):
                     tool_name = call.name
@@ -735,7 +737,6 @@ def run_agent_turn(
                         try:
                             if idx in parallel_prefetched:
                                 result, ran_s, exc, local_buf = parallel_prefetched[idx]
-                                timing["studies_s"] += ran_s
                                 if exc is not None:
                                     raise exc
                                 if local_buf:

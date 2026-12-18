@@ -24,7 +24,6 @@ import copy
 import io
 import json
 import math
-import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -57,25 +56,23 @@ WRITER_VERSION = "2026-11-26"
 # phaseAngleClock) and grounding, and the zero-sequence values.
 _SC_FIELDS = {"PowerTransformerEnd": ("phaseAngleClock", "grounded", "r0", "x0", "b0", "g0"),
               "ACLineSegment": ("r0", "x0", "b0ch", "g0ch")}
+try:
+    from backend import cim_utils as _cu
+except ImportError:
+    import cim_utils as _cu
+
 PROFILES = VERSIONS["2.4.15"]["profiles"]
-_NS = uuid.UUID("2c5b6f0e-3a7d-5e21-9b44-7d1f0c2a9e31")    # derived identifiers of the parts the tables do not have
+_NS = _cu.WRITER_NS
 
 # pandapower's switch types as CIM's Switch subclasses.
-_SWITCH_CLASS = {"CB": "Breaker", "DS": "Disconnector", "LBS": "LoadBreakSwitch", "LS": "Switch"}
+_SWITCH_CLASS = _cu.SWITCH_CLASS
 # A static generator's type as the EnergySchedulingType name pandapower's converter maps back.
 _SGEN_TYPE = {"WP": "WP", "PV": "PV", "BIOGAS": "BioGas", "CHP": "CHP", "OTHERRES": "OtherRES"}
 
 
-# CONDUCTOR's own columns on pandapower's tables (sandbox.py's marks and profiles, overrides, names as loaded).
-CONDUCTOR_COLUMNS = ("proposed", "profile", "profile_spec", "override", "substation_name", "orig_vm_pu",
-                     "orig_min_q_mvar", "orig_max_q_mvar", "q_pf", "q_absorbing", "q_set_mvar", "loaded_name",
-                     # a proposal's scaling and moves: how the time series treat the element on later ticks
-                     "scale_factor", "bus_measured", "bus_moved", "_unscaled_p_mw", "_unscaled_q_mvar",
-                     "_q_from_meas",
-                     # a unit's identity as loaded, when a generator model moved it to the other table
-                     "loaded_table", "loaded_index", "loaded_unit")
-_ELEMENT_TABLES = ("bus", "line", "trafo", "trafo3w", "gen", "sgen", "storage", "load", "shunt", "ext_grid", "switch",
-                   "ward", "xward", "impedance", "motor", "svc", "dcline")
+# CONDUCTOR's own columns on pandapower's tables (single source of truth in cim_utils).
+CONDUCTOR_COLUMNS = _cu.CONDUCTOR_COLUMNS
+_ELEMENT_TABLES = _cu.ELEMENT_TABLES
 
 
 def _missing(v) -> bool:
@@ -85,8 +82,7 @@ def _missing(v) -> bool:
         return False
 
 
-def _id(*parts) -> str:
-    return str(uuid.uuid5(_NS, "|".join(str(p) for p in parts)))
+_id = _cu.writer_id
 
 
 def _num(value, default=0.0) -> float:

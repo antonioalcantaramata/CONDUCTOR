@@ -103,10 +103,17 @@ _SIGNED_CURRENCY_RE = re.compile(r"-\s?[€$£]\s?$")
 # guard against a decimal ("Bus 7.5") once refused "Line 14-8." whole and
 # matched "Line 14" alone, leaving "-8" to be read as a figure (14 of 60
 # untraced figures sampled in the CIM layer paper's runs were such fragments).
+_ELEM_ITEM = (
+    r"#?\s?\d+(?:\s?[-\u2010\u2011\u2013]\s?\d+)?"
+    r"(?!\d|[.,]\d|\s?[-\u2010\u2011\u2013]\s?\d)"
+    r"(?!\s?(?:%|MW|Mvar|MVAr|MVA|kV|p\.?u\.?|€|EUR|h\b|min\b))"
+)
 ELEMENT_NO_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:bus|line|transformer|trafo|gen|generator|unit|node|feeder|substation|outage)"
-    r"\s?#?\s?\d+(?:\s?[-\u2010\u2011\u2013]\s?\d+)?(?!\d|[.,]\d|\s?[-\u2010\u2011\u2013]\s?\d)"
-    r"(?!\s?(?:%|MW|Mvar|MVAr|MVA|kV|p\.?u\.?|€|EUR|h\b|min\b))", re.IGNORECASE)
+    r"(?<![A-Za-z0-9_])(?:buses|bus|lines?|transformers?|trafos?|gens?|generators?|units?|nodes?|feeders?|substations?|outages?)"
+    r"\s?" + _ELEM_ITEM +
+    r"(?:(?:\s*,\s*|\s+(?:and|&|to)\s+)" + _ELEM_ITEM + r")*",
+    re.IGNORECASE,
+)
 
 NK_RE = re.compile(r"(?<![A-Za-z0-9_])[Nn]\s?[-\u2010\u2011\u2013]\s?\d+(?:\s?[-\u2010\u2011\u2013]\s?\d+)?"
                    r"(?!\d|\.\d)")
@@ -553,6 +560,9 @@ def digit_element_names(record: dict) -> frozenset[str]:
     for entry in (record.get("tool_results") or []) if isinstance(record, dict) else []:
         if isinstance(entry, dict) and entry.get("name") not in AGENT_WRITTEN:
             scan(entry.get("result"))
+    for entry in (record.get("earlier_results") or []) if isinstance(record, dict) else []:
+        if isinstance(entry, dict) and entry.get("name") not in AGENT_WRITTEN:
+            scan(entry.get("result"))
     return frozenset(n for n in found if any(c.isdigit() for c in n) and any(c.isalpha() for c in n))
 
 
@@ -563,7 +573,7 @@ def digit_element_names(record: dict) -> frozenset[str]:
 AGENT_WRITTEN = frozenset({"record_investigation"})
 
 
-def collect_sources(record: dict) -> list[Source]:
+def collect_sources(record: dict, *, vocabulary: frozenset | None = None) -> list[Source]:
     """Every number the turn had legitimate access to, with what it belongs to.
 
     Three origins, all of them fair: what the tools returned, what they were
@@ -571,7 +581,7 @@ def collect_sources(record: dict) -> list[Source]:
     user's own voltage limit, quoted back in the answer, as an invention.
     """
     sources: list[Source] = []
-    vocabulary = element_names(record)
+    vocabulary = element_names(record) if vocabulary is None else vocabulary
 
     for entry in record.get("tool_results") or []:
         # A malformed entry costs its own sources, not the whole grading pass.
@@ -662,6 +672,9 @@ def _bus_sums(record: dict) -> list[Source]:
     for entry in record.get("tool_results") or []:
         if isinstance(entry, dict) and entry.get("name") not in AGENT_WRITTEN:
             visit(entry.get("result"), entry.get("name", "tool"))
+    for entry in record.get("earlier_results") or []:
+        if isinstance(entry, dict) and entry.get("name") not in AGENT_WRITTEN:
+            visit(entry.get("result"), f"earlier:{entry.get('name', 'tool')}")
     return out
 
 
@@ -1493,8 +1506,10 @@ def answer_to_check(answer: str, calls: Iterable[dict] = ()) -> str:
     return "\n".join(line for line in (answer or "").splitlines() if not _CHOICE_LINE.match(line))
 
 
-def check_turn(record: dict) -> ProvenanceReport:
+def check_turn(record: dict, *, ctx: Any = None) -> ProvenanceReport:
     """Grade one session-log turn record."""
+    if ctx is not None:
+        return ctx.provenance_report
     return check_answer(
         answer_to_check(record.get("assistant") or "", record.get("tool_calls") or ()),
         collect_sources(record),

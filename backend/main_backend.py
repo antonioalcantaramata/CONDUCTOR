@@ -37,10 +37,10 @@ import os
 for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_var, "1")
 
-import asyncio
 import contextvars
 import functools
 import hashlib
+import inspect
 import json
 import math
 import threading
@@ -58,15 +58,151 @@ import copy
 import pandas as pd
 import numpy as np
 import requests
-from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
-import anyio
 from pyomo.environ import value
 from pyomo.opt import TerminationCondition
 import time
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
+try:
+    from backend.state import (
+        AppState as AppState,
+        RWLock as RWLock,
+        StudyContext as StudyContext,
+        current_study as _current_study,
+        state as _state,
+        study_scope as _study_scope,
+        wrap_worker as _in_this_study,
+    )
+    from backend.schemas import (
+        DEFAULT_GRID_PROFILE as DEFAULT_GRID_PROFILE,
+        LOAD_PF_MIN as LOAD_PF_MIN,
+        _LOOK_AHEAD_EPISODES as _LOOK_AHEAD_EPISODES,
+        _LOOK_AHEAD_MAX_HOURS as _LOOK_AHEAD_MAX_HOURS,
+        _REFERENCE_MODES as _REFERENCE_MODES,
+        _STATIC_VM_LOWER as _STATIC_VM_LOWER,
+        _STATIC_VM_UPPER as _STATIC_VM_UPPER,
+        AdvanceTimeRequest as AdvanceTimeRequest,
+        AssumptionsRequest as AssumptionsRequest,
+        AttributionRequest as AttributionRequest,
+        CimLinksRequest as CimLinksRequest,
+        CompareNetworksRequest as CompareNetworksRequest,
+        ContingencyOptimizeRequest as ContingencyOptimizeRequest,
+        ContingencyRequest as ContingencyRequest,
+        ContingencySweepRequest as ContingencySweepRequest,
+        CostsRequest as CostsRequest,
+        DataSeriesRequest as DataSeriesRequest,
+        DeclarationRequest as DeclarationRequest,
+        ElementTimeseriesRequest as ElementTimeseriesRequest,
+        FetchDataRequest as FetchDataRequest,
+        FlexibilityEnvelopeRequest as FlexibilityEnvelopeRequest,
+        FlexibilityRequest as FlexibilityRequest,
+        FollowMeasuredRequest as FollowMeasuredRequest,
+        ForgetRequest as ForgetRequest,
+        GeneratorModelRequest as GeneratorModelRequest,
+        GridRequest as GridRequest,
+        HistoricalRiskRequest as HistoricalRiskRequest,
+        HoldOptionRequest as HoldOptionRequest,
+        HostingCapacityRequest as HostingCapacityRequest,
+        InvestigateRequest as InvestigateRequest,
+        KPIOverTimeRequest as KPIOverTimeRequest,
+        KPIRequest as KPIRequest,
+        LookAheadRequest as LookAheadRequest,
+        NamesRequest as NamesRequest,
+        PlanRequest as PlanRequest,
+        PreventionRequest as PreventionRequest,
+        ProbabilisticRSARequest as ProbabilisticRSARequest,
+        ProposalEditRequest as ProposalEditRequest,
+        PushDataRequest as PushDataRequest,
+        ResetActiveNetworkRequest as ResetActiveNetworkRequest,
+        RobustFlexibilityRequest as RobustFlexibilityRequest,
+        ScanScenariosRequest as ScanScenariosRequest,
+        ScenarioRequest as ScenarioRequest,
+        SecurityOverTimeRequest as SecurityOverTimeRequest,
+        SettingsRevertRequest as SettingsRevertRequest,
+        SyntheticPreviewRequest as SyntheticPreviewRequest,
+        SyntheticRequest as SyntheticRequest,
+        WorstCaseRequest as WorstCaseRequest,
+        _KPIStudy as _KPIStudy,
+        _NetworkLimitsMixin as _NetworkLimitsMixin,
+        _NoOption as _NoOption,
+        _TimeseriesRequest as _TimeseriesRequest,
+        _WindowRequest as _WindowRequest,
+        _fill_network_limits as _fill_network_limits,
+        _network_limits as _network_limits,
+        _non_negative_capacities as _non_negative_capacities,
+    )
+    from backend.routers import register_routers as _register_routers
+except ImportError:
+    from state import (
+        AppState as AppState,
+        RWLock as RWLock,
+        StudyContext as StudyContext,
+        current_study as _current_study,
+        state as _state,
+        study_scope as _study_scope,
+        wrap_worker as _in_this_study,
+    )
+    from schemas import (
+        DEFAULT_GRID_PROFILE as DEFAULT_GRID_PROFILE,
+        LOAD_PF_MIN as LOAD_PF_MIN,
+        _LOOK_AHEAD_EPISODES as _LOOK_AHEAD_EPISODES,
+        _LOOK_AHEAD_MAX_HOURS as _LOOK_AHEAD_MAX_HOURS,
+        _REFERENCE_MODES as _REFERENCE_MODES,
+        _STATIC_VM_LOWER as _STATIC_VM_LOWER,
+        _STATIC_VM_UPPER as _STATIC_VM_UPPER,
+        AdvanceTimeRequest as AdvanceTimeRequest,
+        AssumptionsRequest as AssumptionsRequest,
+        AttributionRequest as AttributionRequest,
+        CimLinksRequest as CimLinksRequest,
+        CompareNetworksRequest as CompareNetworksRequest,
+        ContingencyOptimizeRequest as ContingencyOptimizeRequest,
+        ContingencyRequest as ContingencyRequest,
+        ContingencySweepRequest as ContingencySweepRequest,
+        CostsRequest as CostsRequest,
+        DataSeriesRequest as DataSeriesRequest,
+        DeclarationRequest as DeclarationRequest,
+        ElementTimeseriesRequest as ElementTimeseriesRequest,
+        FetchDataRequest as FetchDataRequest,
+        FlexibilityEnvelopeRequest as FlexibilityEnvelopeRequest,
+        FlexibilityRequest as FlexibilityRequest,
+        FollowMeasuredRequest as FollowMeasuredRequest,
+        ForgetRequest as ForgetRequest,
+        GeneratorModelRequest as GeneratorModelRequest,
+        GridRequest as GridRequest,
+        HistoricalRiskRequest as HistoricalRiskRequest,
+        HoldOptionRequest as HoldOptionRequest,
+        HostingCapacityRequest as HostingCapacityRequest,
+        InvestigateRequest as InvestigateRequest,
+        KPIOverTimeRequest as KPIOverTimeRequest,
+        KPIRequest as KPIRequest,
+        LookAheadRequest as LookAheadRequest,
+        NamesRequest as NamesRequest,
+        PlanRequest as PlanRequest,
+        PreventionRequest as PreventionRequest,
+        ProbabilisticRSARequest as ProbabilisticRSARequest,
+        ProposalEditRequest as ProposalEditRequest,
+        PushDataRequest as PushDataRequest,
+        ResetActiveNetworkRequest as ResetActiveNetworkRequest,
+        RobustFlexibilityRequest as RobustFlexibilityRequest,
+        ScanScenariosRequest as ScanScenariosRequest,
+        ScenarioRequest as ScenarioRequest,
+        SecurityOverTimeRequest as SecurityOverTimeRequest,
+        SettingsRevertRequest as SettingsRevertRequest,
+        SyntheticPreviewRequest as SyntheticPreviewRequest,
+        SyntheticRequest as SyntheticRequest,
+        WorstCaseRequest as WorstCaseRequest,
+        _KPIStudy as _KPIStudy,
+        _NetworkLimitsMixin as _NetworkLimitsMixin,
+        _NoOption as _NoOption,
+        _TimeseriesRequest as _TimeseriesRequest,
+        _WindowRequest as _WindowRequest,
+        _fill_network_limits as _fill_network_limits,
+        _network_limits as _network_limits,
+        _non_negative_capacities as _non_negative_capacities,
+    )
+    from routers import register_routers as _register_routers
 
 import load_gen_assignment as lg
 import rsa_engine as rs
@@ -114,7 +250,6 @@ BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(BACKEND_DIR, ".."))
 DATA_FILES_DIR = os.path.join(REPO_ROOT, "data_files")
 SYSTEMS_DIR = os.path.join(REPO_ROOT, "systems")
-DEFAULT_GRID_PROFILE = "pglib_case30"
 _LAST_UPLOAD_SENTINEL      = os.path.join(SYSTEMS_DIR,    "last_uploaded.json")
 _LAST_TIMESERIES_SENTINEL  = os.path.join(DATA_FILES_DIR, "last_uploaded_timeseries.json")
 _LAST_FORECAST_SENTINEL    = os.path.join(DATA_FILES_DIR, "last_uploaded_forecast.json")
@@ -202,11 +337,11 @@ def _safe_float(v, ndigits: int = 4):
 # are needed.  T4 will drive these from YAML network profiles instead.
 # ---------------------------------------------------------------------------
 
-# {substation_name -> Pg_max_mw} — built from net.sgen/net.gen["max_p_mw"].
-PG_MAX_DATA: dict = {}
+# {substation_name -> Pg_max_mw} — backed by `_state.pg_max_data`.
+PG_MAX_DATA: dict = _state.pg_max_data
 
 # Canonical substation/generator name list for lg.assign_* fuzzy matching.
-substations: list = []
+substations: list = _state.substations
 
 
 def get_substation_names(net) -> list:
@@ -422,9 +557,10 @@ def _remember_dispatch(rows, ts: str, request, outage: str | None = None) -> Non
     (a check re-running the study under another reading)."""
     if getattr(request, "remember", True) is False:
         return
-    app_data["last_dispatch_result"] = rows
-    app_data["last_dispatch_timestamp"] = ts
-    app_data["last_dispatch_context"] = _dispatch_context(request, outage)
+    with _CACHE_LOCK:
+        app_data["last_dispatch_result"] = rows
+        app_data["last_dispatch_timestamp"] = ts
+        app_data["last_dispatch_context"] = _dispatch_context(request, outage)
 
 
 def _current_margin_within_limits(request) -> float:
@@ -658,36 +794,8 @@ def _exchange_cap_diagnosis(uncapped: dict, capped_model, when: str = "") -> dic
 #   net            : pandapowerNet — base grid
 #   db_full        : dict — pre-computed Ybus for the network as loaded; an
 #                    outage is this database without the outaged branch
-app_data = {
-    "timestamps": [],
-    "measurements": {},
-    "current_index": 0,
-    # Forecast dataset — a parallel, read-only look-ahead series used by planning
-    # and rescheduling tools. Has no simulation clock of its own (window scans
-    # start at index 0). Empty until a forecast is generated or uploaded.
-    "forecast_timestamps": [],
-    "forecasts": {},
-    # Provenance of each dataset: "synthetic" (auto-generated on network upload)
-    # or "uploaded" (user-supplied CSV). Drives the overwrite-confirmation on
-    # data upload — replacing user data asks first; replacing synthetic does not.
-    "measurements_source": "synthetic",
-    "forecasts_source": "synthetic",
-    "net": None,
-    "db_full": None,
-    "admittance_source": "generated",  # generated | uploaded_csv
-    "ipopt_available": None,  # probed once at startup; None = not yet checked
-    "grid_profile": {},   # metadata exposed via GET /api/grid_constants
-    "last_dispatch_result": [],
-    "last_dispatch_timestamp": None,
-    "last_dispatch_context": None,
-    "default_vm_lower": 0.95,  # network-specific defaults, overwritten at load time
-    "default_vm_upper": 1.05,
-    # Network proposals (sandbox): {id -> {"id", "edits", "hash", ...}} and
-    # their materialisations; emptied whenever the base network is replaced.
-    "proposals": {},
-    "_proposal_cache": {},
-    "_peaks_cache": {},
-}
+# Canonical backend state dict — owned by `backend/state.py::AppState`.
+app_data = _state.data
 
 
 # ---------------------------------------------------------------------------
@@ -846,26 +954,27 @@ class _LazyDerivedCim(dict):
         self._materialized = False
 
     def _materialize(self) -> None:
-        if self._materialized:
-            return
-        self._materialized = True
-        try:
-            import io as _io
-            from datetime import datetime, timezone
+        with _CACHE_LOCK:
+            if self._materialized:
+                return
+            self._materialized = True
+            try:
+                import io as _io
+                from datetime import datetime, timezone
 
-            import cgmes_writer
-            import cim_model
-            net = self._net_ref
-            created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            pkg = cgmes_writer.package(net, str(super().__getitem__("fingerprint")),
-                                       name=str(getattr(net, "name", "") or "network"), created=created)
-            model = cim_model.CimModel.read(_io.BytesIO(pkg))
-            super().__setitem__("package", pkg)
-            super().__setitem__("model", model)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[cim] The network could not be written as CGMES ({exc}).")
-            super().__setitem__("package", None)
-            super().__setitem__("model", None)
+                import cgmes_writer
+                import cim_model
+                net = self._net_ref
+                created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                pkg = cgmes_writer.package(net, str(super().__getitem__("fingerprint")),
+                                           name=str(getattr(net, "name", "") or "network"), created=created)
+                model = cim_model.CimModel.read(_io.BytesIO(pkg))
+                super().__setitem__("package", pkg)
+                super().__setitem__("model", model)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[cim] The network could not be written as CGMES ({exc}).")
+                super().__setitem__("package", None)
+                super().__setitem__("model", None)
 
     def __getitem__(self, key):
         if key in ("model", "package") and not self._materialized:
@@ -1147,19 +1256,24 @@ def _materialised(name: str) -> dict:
         raise HTTPException(status_code=503, detail="No network loaded yet.")
     proposal = _proposals().get(name)
     if proposal is None:
-        # Discarding is not serialised with the studies (the sidebar must not
-        # wait behind a long optimisation), so a proposal can go mid-study.
         raise HTTPException(status_code=409, detail=f"Proposal {name!r} was discarded during the study.")
-    cache = app_data.setdefault("_proposal_cache", {})
     key = (id(base), proposal["hash"])
-    entry = cache.get(name)
-    if entry is None or entry["key"] != key:
-        net, via = _proposal_network(name, base, proposal), "edits"
-        if isinstance(net, tuple):
-            net, via = net
-        entry = {"key": key, "net": net, "db_full": None, "db_error": None, "via": via}
-        cache[name] = entry
-    return entry
+    with _CACHE_LOCK:
+        cache = app_data.setdefault("_proposal_cache", {})
+        entry = cache.get(name)
+        if entry is not None and entry["key"] == key:
+            return entry
+    net, via = _proposal_network(name, base, proposal), "edits"
+    if isinstance(net, tuple):
+        net, via = net
+    new_entry = {"key": key, "net": net, "db_full": None, "db_error": None, "via": via}
+    with _CACHE_LOCK:
+        cache = app_data.setdefault("_proposal_cache", {})
+        existing = cache.get(name)
+        if existing is not None and existing["key"] == key:
+            return existing
+        cache[name] = new_entry
+        return new_entry
 
 
 def _proposal_network(name: str, base, proposal: dict):
@@ -1329,14 +1443,16 @@ def _db_for(kind: str = "full", request=None):
                    "(power flows) of proposals still work.",
         )
     entry = _materialised(name)
-    if entry["db_full"] is None and entry["db_error"] is None:
-        try:
-            entry["db_full"] = nl.build_ybus_full(entry["net"])
-        except Exception as exc:
-            entry["db_error"] = str(exc)
-    if entry["db_error"]:
-        raise HTTPException(status_code=422, detail=f"Proposal {name!r}: {entry['db_error']}")
-    return entry["db_full"]
+    with _CACHE_LOCK:
+        if entry["db_full"] is None and entry["db_error"] is None:
+            try:
+                entry["db_full"] = nl.build_ybus_full(entry["net"])
+            except Exception as exc:
+                entry["db_error"] = str(exc)
+        db_full, db_error = entry["db_full"], entry["db_error"]
+    if db_error:
+        raise HTTPException(status_code=422, detail=f"Proposal {name!r}: {db_error}")
+    return db_full
 
 
 def _pg_max_for(request=None, net=None) -> dict:
@@ -1364,13 +1480,18 @@ def _pg_max_for(request=None, net=None) -> dict:
 
 def _dataset_peaks(dataset: dict) -> dict:
     """`sandbox.dataset_peaks` of a dataset, computed once per dataset."""
-    cache = app_data.setdefault("_peaks_cache", {})
     ts = list(dataset)
     key = (id(dataset), len(ts), ts[0] if ts else None, ts[-1] if ts else None)
-    if key not in cache:
+    with _CACHE_LOCK:
+        cache = app_data.setdefault("_peaks_cache", {})
+        if key in cache:
+            return cache[key]
+    peaks = sb.dataset_peaks(dataset)
+    with _CACHE_LOCK:
+        cache = app_data.setdefault("_peaks_cache", {})
         cache.clear()  # one dataset at a time is enough; uploads replace it
-        cache[key] = sb.dataset_peaks(dataset)
-    return cache[key]
+        cache[key] = peaks
+        return peaks
 
 
 def _dataset_of(request) -> dict:
@@ -1823,620 +1944,57 @@ def _apply_dispatch_to_net(net, dispatch_rows):
     }
 
 
-class AdvanceTimeRequest(BaseModel):
-    """Request body for ``POST /api/time/advance``.
-
-    Attributes
-    target_timestamp : str | None
-        If provided, jump the simulation clock directly to this timestamp
-        instead of stepping forward by one tick. Accepts full timestamp
-        strings (e.g. ``"2022-03-15 08:00"`` or ``"2022-03-15 08:00:00"``).
-        Prefix matching is supported so partial strings resolve to the
-        first matching tick. If ``None`` (default), advances by one tick.
-    """
-    target_timestamp: str | None = None
 
 
 # Generic limits, used only when no network is loaded to supply its own.
-_STATIC_VM_LOWER = 0.95
-_STATIC_VM_UPPER = 1.05
 
 
-def _network_limits() -> dict[str, float]:
-    """The loaded network's own security limits.
-
-    Also the default voltage band inside the OPF (`opf_vm_*`): a corrective
-    dispatch is judged against the same limits the assessment flagged it by,
-    unless the caller asks for different ones. The OPF used to default to a
-    generic 0.95–1.05 whatever the network's band.
-    """
-    gp = app_data.get("grid_profile") or {}
-    loading = float(gp.get("max_loading_pct", 100.0) or 100.0)
-    vlo = float(app_data.get("default_vm_lower", _STATIC_VM_LOWER))
-    vhi = float(app_data.get("default_vm_upper", _STATIC_VM_UPPER))
-    return {
-        "vm_lower_pu": vlo,
-        "vm_upper_pu": vhi,
-        "max_line_loading_pct": loading,
-        "max_trafo_loading_pct": loading,
-        "opf_vm_lower": vlo,
-        "opf_vm_upper": vhi,
-    }
 
 
-def _fill_network_limits(request) -> None:
-    """Give every limit field the caller did not send the network's own value.
-
-    Called from `_NetworkLimitsMixin` on every request model. An explicit
-    value always wins — including one equal to a generic default.
-    """
-    sent = request.model_fields_set
-    for field, limit in _network_limits().items():
-        # (`opf_vm_*` exist only on the OPF requests; the check below skips
-        # every field a request does not declare.)
-        if field in type(request).model_fields and field not in sent:
-            setattr(request, field, limit)
 
 
-LOAD_PF_MIN = 0.5
 
 
-class _NetworkLimitsMixin(BaseModel):
-    """Fills every security limit the caller did not send with the network's own.
-
-    Request models declare `vm_upper_pu`, `vm_lower_pu`, `max_line_loading_pct`
-    and `max_trafo_loading_pct` with generic defaults. Those defaults used to
-    double as "not specified": `_effective_thresholds` replaced any value equal
-    to 0.95 / 1.05 / 90 with the network's limits, so an operator who *asked*
-    for exactly 0.95–1.05 p.u. or 90 % was silently given 0.94–1.06 / 100 on
-    the bundled networks. And endpoints that never called it (N-1, envelope,
-    hosting capacity, robust OPF) judged the same state against different
-    limits from the RSA.
-
-    Whether a field was sent is now what decides, read from pydantic's own
-    record of the fields set — one rule, applied to every request that carries
-    limits, wherever it is built.
-    """
-
-    # Power factor (lagging) giving each measured load its reactive power, for
-    # this study only; None = the session setting (`/api/assumptions`).
-    load_power_factor: float | None = None
-
-    @field_validator("load_power_factor")
-    @classmethod
-    def _valid_power_factor(cls, value):
-        if value is not None and not (LOAD_PF_MIN <= value <= 1.0):
-            raise ValueError(f"load_power_factor must be between {LOAD_PF_MIN} and 1.0 (lagging).")
-        return value
-
-    @model_validator(mode="after")
-    def _fill_unset_limits(self):
-        _fill_network_limits(self)
-        return self
-
-    @field_validator("pg_max_overrides", "pg_min_overrides", check_fields=False)
-    @classmethod
-    def _capacities_not_negative(cls, value):
-        return _non_negative_capacities(value)
 
 
-def _non_negative_capacities(value: dict | None) -> dict | None:
-    """A unit's output range is in [0, capacity]: a negative minimum is not
-    curtailment (a minimum of 0 already allows that) but a unit drawing power,
-    and the power-factor cone then admits the mirrored reactive range. The
-    agent's validator refuses it too."""
-    bad = {k: v for k, v in (value or {}).items() if v is not None and float(v) < 0}
-    if bad:
-        raise ValueError(f"unit output limits cannot be negative: {bad}. Use 0 to let a unit be turned down fully.")
-    return value
 
 
-class _TimeseriesRequest(_NetworkLimitsMixin):
-    """Mixin for every tool that reads the timeseries.
-
-    ``data_source`` lets the LLM choose which dataset the tool operates on:
-      - ``"measurements"`` (default): historical actuals; point tools default to
-        the live simulation clock.
-      - ``"forecasts"``: read-only look-ahead series; point tools default to the
-        first forecast tick.
-    ``timestamp`` optionally targets one tick within the chosen source (ISO
-    prefix matching, e.g. ``'2000-01-09 18'``). When omitted the default above
-    applies. The two series may share timestamps (a forecast of measured days).
-    ``network`` names the grid studied: ``"base"`` (default) or a proposal id.
-    ``assume_unit_sources``: {unit: source} taken as declared for this study
-    only, nothing kept — how the reading check asks whether a conclusion
-    depends on a fact the CIM layer does not know (an unknown unit counted as
-    wind, a unit known only by its name counted as conventional).
-    """
-    data_source: str = "measurements"
-    timestamp: str | None = None
-    network: str | None = None
-    assume_unit_sources: dict[str, str] | None = None
 
 
-class GridRequest(_TimeseriesRequest):
-    """Request body for ``POST /api/grid/rsa``.
-
-    Attributes
-    load_scaling_factor : float
-        Multiplicative stress factor applied to every load's P and Q
-        before the power flow runs. 1.0 = nominal, 2.0 = doubled
-        demand. Driven by the Global Load Stress slider in the UI.
-    vm_upper_pu : float
-        Upper voltage limit in p.u. Default 1.05.
-    vm_lower_pu : float
-        Lower voltage limit in p.u. Default 0.95.
-    max_line_loading_pct : float
-        Thermal overload threshold for lines in %. Default 90.
-    max_trafo_loading_pct : float
-        Thermal overload threshold for transformers in %. Default 90.
-    """
-    load_scaling_factor: float = 1.0
-    sgen_scaling_factor: float = 1.0
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
-    # A corrective option's reference ("S3:cheapest"): the study runs with its
-    # dispatch applied, at its moment or a later one (its set-points held).
-    option: str | None = None
     # island_mode: bool = False was meant to be added for testing without the swedish slack bus as a contingency event
 
 
-class WorstCaseRequest(_NetworkLimitsMixin):
-    """Request body for ``POST /api/rsa/worst_case``.
-
-    Attributes
-    ----------
-    metric : str
-        The stress metric to find the worst timestamp for.
-        One of: 'violations', 'slack_import', 'max_voltage', 'min_voltage', 'max_loading'.
-    n_steps : int | None
-        Number of ticks to scan from the current index. None = scan all remaining.
-    step_size : int
-        Scan every Nth tick for speed. Default 1 (every tick).
-    vm_upper_pu / vm_lower_pu : float
-        Voltage violation thresholds in p.u.
-    max_line_loading_pct / max_trafo_loading_pct : float
-        Thermal overload thresholds.
-    """
-    metric: str = "violations"
-    n_steps: int | None = None
-    step_size: int = 1
-    data_source: str = "measurements"  # "measurements" (live actuals) or "forecasts"
-    network: str | None = None         # "base" or a proposal id
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
 
 
-class ContingencyRequest(_TimeseriesRequest):
-    """Request body for ``POST /api/contingency/simulate`` (no optimizer).
-
-    Attributes
-    element_type : str
-        Either ``"line"`` or ``"trafo"``. Anything else will return HTTP 400.
-    element_index : int
-        Row index in ``net.line`` or ``net.trafo`` to take out of service.
-    load_scaling_factor : float
-        Same semantics as :class:`GridRequest`.
-    vm_upper_pu : float
-        Upper voltage limit in p.u. Default 1.05.
-    vm_lower_pu : float
-        Lower voltage limit in p.u. Default 0.95.
-    max_line_loading_pct : float
-        Thermal overload threshold for lines in %. Default 90.
-    max_trafo_loading_pct : float
-        Thermal overload threshold for transformers in %. Default 90.
-    """
-    element_type: str
-    element_index: int
-    load_scaling_factor: float = 1.0
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
-    # A corrective option's reference: the outage studied with its dispatch applied.
-    option: str | None = None
     # island_mode: bool = False was meant to be added without the swedish slack bus as a contingency event
 
 
-class ContingencySweepRequest(GridRequest):
-    """Request body for ``POST /api/contingency/simulate_all``. ``option``: a
-    corrective option's reference from an options result ("S3:cheapest") —
-    the sweep then runs at that option's network and load level, with its
-    dispatch applied (and, for an option after an outage, that outage), at
-    its moment or a later one (its set-points held). ``scope``: only the
-    outages of a feeder, a substation or a voltage level ("20 kV"), as the
-    CIM layer gives them (`semantics.scope_branches`); omitted, every line and
-    transformer."""
-    scope: str | None = None
 
 
-class ContingencyOptimizeRequest(_TimeseriesRequest):
-    """Request body for ``POST /api/contingency/optimize``.
-
-    Same fields as :class:`ContingencyRequest` but this endpoint additionally
-    runs topological surgery + Pyomo to fix the resulting violations.
-    """
-    # False: a check re-running this study under another reading (the agent's
-    # reading check) — nothing is kept: no option set, no "last dispatch".
-    remember: bool = True
-    element_type: str
-    element_index: int
-    load_scaling_factor: float = 1.0
-    opf_vm_upper: float = 1.05
-    opf_vm_lower: float = 0.95
-    opf_lambda_p: float = 0.01
-    opf_lambda_q: float = 0.001
-    pg_max_overrides: dict[str, float] = {}
-    pg_min_overrides: dict[str, float] = {}
-    fixed_setpoints: dict[str, float] = {}
-    opf_min_power_factor: float = 0.95
-    opf_current_safety_margin: float = 0.9
-    # As for the flexibility OPF: the operator's conditions, and several
-    # corrective options (or near-optimal alternatives) after the outage.
-    hold_units: list[str] = []
-    options: bool = False
-    near_optimal: bool = False
-    near_optimal_pct: float = Field(default=10.0, gt=0, le=100)
-    near_optimal_methods: list[Literal["hsj", "unit_ranges", "objectives", "random"]] = []
-    near_optimal_count: int = Field(default=5, ge=1, le=5)
-    branch_limits: dict[str, float] = {}
 
 
-class FlexibilityRequest(_TimeseriesRequest):
-    """Request body for ``POST /api/flexibility/optimize``.
-
-    Attributes
-    ----------
-    load_scaling_factor : float
-        Load multiplier. Defaults to 1.0 (actual current load).
-    disabled_generators : list[str]
-        Units taken offline before solving (static generators and
-        voltage-controlled units, by the names results use); an unknown
-        name is refused. The UI currently forwards at most one entry.
-    slack_max_mw : float
-        Maximum bidirectional capacity (MW) of the external-grid
-        interface. Same semantics and clamp as :class:`KPIRequest`.
-        Drives the same global slider as the KPI tab so the dispatch
-        reported here is consistent with the KPI numbers.
-    opf_vm_upper : float
-        Voltage upper bound enforced inside the OPF (p.u.). Default 1.05.
-    opf_vm_lower : float
-        Voltage lower bound enforced inside the OPF (p.u.). Default 0.95.
-    opf_lambda_p : float
-        Weight on active power deviation squared in the OPF objective. Default 0.01.
-    opf_lambda_q : float
-        Weight on reactive power deviation squared in the OPF objective. Default 0.001.
-    pg_max_overrides : dict[str, float]
-        Per-substation active power upper bound overrides (MW). Keys are substation names.
-        Merged on top of the hardcoded Pg_max_data defaults inside the OPF engine.
-    pg_min_overrides : dict[str, float]
-        Per-unit active power lower bound overrides (MW), for must-run
-        constraints. Not negative (refused): every unit's minimum is 0 MW
-        already, so it can be turned down fully.
-    """
-    # False: a check re-running this study under another reading (the agent's
-    # reading check) — nothing is kept: no option set, no "last dispatch".
-    remember: bool = True
-    load_scaling_factor: float = 1.0
-    disabled_generators: list[str] = []
-    slack_max_mw: float | None = None
-    opf_vm_upper: float = 1.05
-    opf_vm_lower: float = 0.95
-    opf_lambda_p: float = 0.01
-    opf_lambda_q: float = 0.001
-    pg_max_overrides: dict[str, float] = {}
-    pg_min_overrides: dict[str, float] = {}
-    fixed_setpoints: dict[str, float] = {}
-    opf_min_power_factor: float = 0.95
-    slack_q_max_mvar: float | None = None
-    opf_current_safety_margin: float = 0.9
-    vm_upper_per_bus: dict[str, float] = {}
-    vm_lower_per_bus: dict[str, float] = {}
-    # Units that keep their active power at the schedule (the operator's
-    # conditions: "without Gen 2", "don't call the battery"); pinned at their
-    # MW at this moment, in the one dispatch and in every option.
-    hold_units: list[str] = []
-    # Lines or transformers held below a share of their rating, % ("L30": 80):
-    # to avoid violations on chosen branches, or to keep headroom on one that
-    # overloads after outages. Replaces the safety margin on those branches.
-    branch_limits: dict[str, float] = {}
-    # With options: instead of the named strategies, the cheapest option and up
-    # to `near_optimal_count` near-optimal alternatives, each within
-    # `near_optimal_pct` of its cost, found by `near_optimal_methods`
-    # (Hop-Skip-Jump, unit ranges, other objectives, random directions) and
-    # picked farthest-first (flex_options.generate_near_optimal).
-    near_optimal: bool = False
-    near_optimal_pct: float = Field(default=10.0, gt=0, le=100)
-    # An N-1 security study (scopf.py): the dispatch that stays within limits
-    # after each critical outage — "preventive" (no action needed), "corrective"
-    # (an action within each unit's reach exists), or "both" — compared with the
-    # least-disturbance and cheapest options by their N-1 screens.
-    n1: Literal["preventive", "corrective", "both"] | None = None
-    n1_outages: list[str] = []                       # outages to study; default: the critical ones
-    # Loading allowed after an outage; None = the network's own limit, the one
-    # every N-1 screen uses (100 % on the bundled networks), so they agree.
-    n1_emergency_loading_pct: float | None = Field(default=None, ge=50, le=150)
-    n1_reach_pct: float = Field(default=20.0, gt=0, le=100)
-    # After an outage, corrective actions may also reduce load — demand
-    # response, then load relief — when redispatch alone cannot secure it.
-    n1_load_reduction: bool = True
-    # Near-optimal: which MGA methods fill the pool (default: all), and how
-    # many alternatives to show.
-    near_optimal_methods: list[Literal["hsj", "unit_ranges", "objectives", "random"]] = []
-    near_optimal_count: int = Field(default=5, ge=1, le=5)
-    # True: several corrective dispatches (flex_options.py), each the solution
-    # of a strategy, scored the same way — instead of the one least-disturbance
-    # dispatch. The default dispatch is unchanged either way.
-    options: bool = False
-    # Start from a corrective option ("S3:cheapest") instead of the schedule:
-    # its set-points held to this moment (its own or a later one) are what the
-    # corrective action changes — "we took the cheapest at 20:00; what now at 21:00?"
-    from_option: str | None = None
 
 
-class _KPIStudy(BaseModel):
-    """What a KPI study takes at one moment and over a window (`kpis.py`):
-    the corrective options' conditions, and what to compare the schedule with."""
-    slack_max_mw: float | None = None
-    slack_q_max_mvar: float | None = None
-    opf_lambda_p: float = 0.01
-    opf_lambda_q: float = 0.001
-    pg_max_overrides: dict[str, float] = {}
-    pg_min_overrides: dict[str, float] = {}
-    fixed_setpoints: dict[str, float] = {}
-    opf_min_power_factor: float = 0.95
-    opf_current_safety_margin: float = 0.9
-    hold_units: list[str] = []
-    branch_limits: dict[str, float] = {}
-    # A corrective option to compare with the schedule, by its ref ("S3:cheapest"),
-    # held from its own moment at a later one; default: the cheapest at each moment.
-    option: str | None = None
-    # Also the cost of N-1 security: a security-constrained OPF at each moment (slower).
-    n1: Literal["preventive", "corrective", "both"] | None = None
-
-    @field_validator("pg_max_overrides", "pg_min_overrides")
-    @classmethod
-    def _capacities_not_negative(cls, value):
-        return _non_negative_capacities(value)
 
 
-class KPIRequest(_KPIStudy, _TimeseriesRequest):
-    """Request body for ``POST /api/kpi/evaluate``: the indicators at one
-    moment, the schedule against a corrective action. The `vm_*_pu` and
-    `max_*_loading_pct` limits judge each state's power flow (the network's own
-    unless sent); `opf_vm_*` bound the corrective options' OPF."""
-    load_scaling_factor: float = 1.0
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
-    opf_vm_upper: float | None = None
-    opf_vm_lower: float | None = None
 
 
-class ElementTimeseriesRequest(_TimeseriesRequest):
-    """Request body for ``POST /api/grid/element_timeseries``.
-
-    Attributes
-    ----------
-    element_type : str
-        One of ``'bus'``, ``'line'``, or ``'trafo'``.
-    element_name : str
-        Partial or exact element name. Case-insensitive substring match
-        against the ``name`` column of the corresponding pandapower table.
-        For buses use substation name fragments (e.g. ``'Alpha'``).
-        Integer string accepted as fallback index.
-    start_timestamp : str | None
-        Prefix of the first timestamp to include (e.g. ``'2022-01-03'``).
-        If ``None``, starts at the current simulation index.
-    end_timestamp : str | None
-        Prefix of the last timestamp to include (inclusive).
-        If ``None``, extends to the end of the dataset.
-    n_steps : int | None
-        Cap on the number of ticks to scan. Applied after resolving the
-        start index.
-    step_size : int
-        Scan every Nth tick. Default 1 (every tick). Use 4 for hourly.
-    load_scaling_factor : float
-        Multiplicative load multiplier. Default 1.0.
-    vm_upper_pu / vm_lower_pu : float
-        Voltage violation thresholds stored in the response for the renderer.
-    max_line_loading_pct / max_trafo_loading_pct : float
-        Thermal thresholds stored in the response for the renderer.
-    """
-    element_type: str
-    element_name: str
-    start_timestamp: str | None = None
-    end_timestamp: str | None = None
-    n_steps: int | None = None
-    step_size: int = 1
-    load_scaling_factor: float = 1.0
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
 
 
-class ScanScenariosRequest(_TimeseriesRequest):
-    """Request body for ``POST /api/rsa/scan_scenarios``.
-
-    Attributes
-    ----------
-    sgen_scales : list[float]
-        Renewable output scaling factors to compare. Default is
-        ``[0.7, 1.0, 1.3]``: low, as measured, high — fixed multipliers, not
-        percentiles of any distribution. Each value multiplies all sgen
-        ``p_mw`` and ``q_mvar`` columns (each unit keeps its power factor)
-        before ``pp.runpp`` is called. 1.0 = measured output.
-    start_timestamp / end_timestamp : str | None
-        ISO prefix for time window endpoints. Prefix matching supported.
-    n_steps : int | None
-        Cap on the number of ticks to scan per scenario.
-    step_size : int
-        Sample every Nth tick. Default 1.
-    load_scaling_factor : float
-        Multiplicative load multiplier applied in every scenario.
-    vm_upper_pu / vm_lower_pu : float
-        Voltage violation thresholds. Default 1.05 / 0.95.
-    max_line_loading_pct / max_trafo_loading_pct : float
-        Thermal overload thresholds. Default 90.0.
-    """
-    sgen_scales: list[float] = [0.7, 1.0, 1.3]
-    start_timestamp: str | None = None
-    end_timestamp: str | None = None
-    n_steps: int | None = None
-    step_size: int = 1
-    load_scaling_factor: float = 1.0
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
 
 
-class ProbabilisticRSARequest(_TimeseriesRequest):
-    """Request body for ``POST /api/rsa/probabilistic``.
-
-    Attributes
-    ----------
-    n_samples : int
-        Number of Latin Hypercube samples to draw. Default 200.
-    sgen_sigma : float
-        Relative std deviation for renewable forecast error around the current
-        sgen estimate. Default 0.00 (disabled unless explicitly requested).
-        Uncertainty is applied to available
-        renewable resource (with capacity clipping and setpoint ceiling), not
-        directly to commanded setpoints.
-    load_sigma : float
-        Relative std deviation for the load multiplier distribution. Default 0.05 (±5%).
-    vm_upper_pu / vm_lower_pu : float
-        Voltage violation thresholds. Default 1.05 / 0.95.
-    max_line_loading_pct / max_trafo_loading_pct : float
-        Thermal overload thresholds. Default 90.0.
-    """
-    n_samples: int = 200
-    sgen_sigma: float = 0.0
-    load_sigma: float = 0.05
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
 
 
-class HistoricalRiskRequest(_TimeseriesRequest):
-    """Request body for ``POST /api/rsa/historical_risk``.
-
-    Empirical exceedance / near-miss statistics over a historical window,
-    with optional conditional bins (`condition`, `n_bins`). A near miss is
-    within `near_miss_band` (p.u.) of a voltage limit or `near_miss_band_pct`
-    (percentage points) of a loading limit.
-    """
-    target: str = "all"
-    window_start: str | None = None
-    window_end: str | None = None
-    condition: str | None = None
-    n_bins: int = 4
-    near_miss_band: float = 0.005          # p.u., buses
-    near_miss_band_pct: float = Field(default=5.0, ge=0, le=100)   # percentage points, lines and trafos
-    worst_n: int = 5
-    load_scaling_factor: float = 1.0
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
-    parallel: bool = False
-    max_workers: int | None = None
 
 
-class FlexibilityEnvelopeRequest(_TimeseriesRequest):
-    """Request body for ``POST /api/flexibility/envelope``.
-
-    Sweeps a target generator over a rectangular (P, Q) grid while holding
-    all other generators at their current setpoints. Returns a feasibility
-    map: for each (P, Q) point, whether voltages and thermal loading stay
-    within limits.
-
-    Attributes
-    ----------
-    gen_name : str
-        Substation name of the generator to sweep (e.g. ``"Echo"``).
-    p_min_mw / p_max_mw : float | None
-        Active power sweep range. Defaults to ``[0.0, PG_MAX_DATA[gen_name]]``.
-    q_min_mvar / q_max_mvar : float | None
-        Reactive power sweep range. Defaults to ``±max(P_base × tan(acos(0.9)), 0.3)``
-        (the PF 0.9 capability at the unit's present output).
-    resolution : int
-        Grid resolution: ``resolution × resolution`` power-flow runs. Default 20.
-        Capped at 25 to keep response time under ~10 s with parallel execution.
-    vm_upper_pu / vm_lower_pu : float
-        Voltage violation thresholds. Unset: the network's own limits.
-    max_line_loading_pct / max_trafo_loading_pct : float
-        Thermal overload thresholds. Unset: the network's own limits.
-    load_scaling_factor : float
-        Load stress multiplier applied before the sweep. Default 1.0.
-    """
-    gen_name: str
-    p_min_mw: float | None = None
-    p_max_mw: float | None = None
-    q_min_mvar: float | None = None
-    q_max_mvar: float | None = None
-    resolution: int = 20
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 100.0
-    max_trafo_loading_pct: float = 100.0
-    load_scaling_factor: float = 1.0
-    reference_state: str = "scada"  # "scada" | "post_opf" | "custom"
-    dispatch_overrides: dict | None = None
 
 
-class HostingCapacityRequest(_TimeseriesRequest):
-    """Request body for ``POST /api/flexibility/hosting_capacity``.
-
-    First implementation slice is deterministic and single-bus only. The
-    default behavior evaluates all three ``q_mode`` variants in one call so
-    the spread is visible to the user.
-    """
-    bus: int | str
-    q_mode: str = "all"
-    power_factor: float = 0.95
-    pf_sign: str = "absorbing"
-    mode: str = "deterministic"
-    risk_threshold: float = 0.05
-    n_samples: int = 200
-    added_gen_sigma: float = 0.1
-    load_sigma: float = 0.0
-    uncertainty_scope: str = "added_generation_only"
-    timestamp: str | None = None
-    p_max_search_mw: float | None = None
-    tolerance_mw: float = 0.1
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
 
 
-class FetchDataRequest(BaseModel):
-    """Request body for ``POST /api/eddk/fetch``.
-
-    Date strings are YYYY-MM-DD. They are parsed by
-    ``pipeline_functions.define_timespan``.
-    """
-    start_date: str = "2022-08-01"
-    end_date: str = "2022-08-02"
 
 
-class PushDataRequest(BaseModel):
-    """Placeholder for the Phase-4 EDDK push payload. Intentionally empty."""
-    pass
 
 
-class ResetActiveNetworkRequest(BaseModel):
-    """Request body for ``POST /api/network/reset_active``; no profile: the default."""
-    profile_name: str | None = DEFAULT_GRID_PROFILE
 
 
 def _build_and_store_ybus(net) -> None:
@@ -3432,49 +2990,13 @@ app = FastAPI(lifespan=lifespan)
 # thread instead. They share the network, the clock and the admittance
 # database, so one lock still runs them one at a time — as before — while the
 # cheap reads below stay answerable.
-_STATE_LOCK = threading.Lock()
-_holds_state = threading.local()
-# What the elements a proposal added inject at the first tick a request
-# studied (set by `_assign_tick`, read by `_echo_network`).
-_tick_report = threading.local()
-# The load power factor of the study running in this thread, and whether a
-# tick used it (studies run one at a time, under _STATE_LOCK).
-_study = threading.local()
-_STUDY_MERGE = threading.Lock()
-
-
-def _in_this_study(fn):
-    """`fn` for a worker thread of the study running in this thread.
-
-    `_study` and `_tick_report` are per thread: a worker of a thread pool
-    started without them, so its ticks took the session's load power factor
-    instead of the study's own, and the result said neither which one nor what
-    a proposal's elements injected. The worker now starts with the study's
-    setting and hands back what its ticks used.
-    """
-    study, report = _study.__dict__, _tick_report.__dict__    # this thread's own
-
-    def run(*args, **kwargs):
-        _study.load_pf, _study.pf_used, _study.q_share = study.get("load_pf"), False, None
-        # The facts this study assumes (`assume_unit_sources`) hold in its workers too.
-        _study.assumed_sources = study.get("assumed_sources")
-        _tick_report.first = None
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            with _STUDY_MERGE:
-                if getattr(_study, "pf_used", False):
-                    study["pf_used"] = True
-                    share = getattr(_study, "q_share", None)
-                    if share:
-                        seen = study.get("q_share") or share
-                        study["q_share"] = (min(seen[0], share[0]), max(seen[1], share[1]))
-                first = getattr(_tick_report, "first", None)
-                if first and report.get("first", "unset") is None:
-                    report["first"] = first
-            _study.load_pf = None
-
-    return run
+# Concurrency: re-entrant writer-preferring Reader-Writer Lock (`backend/state.py`).
+# Read-only studies run concurrently under `_state.read_lock()`; state mutations
+# (uploads, settings, clock, proposals) take `_state.write_lock()` exclusively.
+_STATE_LOCK = _state.rwlock
+_CACHE_LOCK = _state.cache_lock
+_tick_report = _state.tick_report_proxy
+_study = _state.study_proxy
 
 
 def _echo_power_factor(result):
@@ -3529,48 +3051,74 @@ def _echo_network(result, args, kwargs):
     return result
 
 
-def _off_event_loop(endpoint):
-    @functools.wraps(endpoint)
-    async def run_in_worker(*args, **kwargs):
-        if getattr(_holds_state, "active", False):
-            # One locked endpoint calling another (robust → optimise): this
-            # thread already holds the lock.
-            return await endpoint(*args, **kwargs)
+def _study_endpoint(mode: str = "read"):
+    """Wrap a synchronous FastAPI endpoint with `RWLock` (`read` or `write`) and
+    an explicit `StudyContext` (`backend/state.py`).
 
-        def locked():
-            with _STATE_LOCK:
-                _holds_state.active = True
-                _tick_report.first = None
+    FastAPI executes standard `def` endpoints in AnyIO's threadpool natively,
+    eliminating nested `asyncio.run(...)` calls while allowing concurrent
+    read-only studies and exclusive state mutations.
+    """
+    if mode not in ("read", "write"):
+        raise ValueError(f"Unknown lock mode: {mode!r}")
+
+    def decorator(endpoint):
+        if inspect.iscoroutinefunction(endpoint):
+            import anyio as _anyio
+            import asyncio as _asyncio
+
+            @functools.wraps(endpoint)
+            async def run_async_compat(*args, **kwargs):
+                if (mode == "read" and _STATE_LOCK.holds_lock) or (mode == "write" and _STATE_LOCK.holds_write):
+                    return await endpoint(*args, **kwargs)
+
+                def _locked_async():
+                    lock_cm = _STATE_LOCK.read_lock() if mode == "read" else _STATE_LOCK.write_lock()
+                    with lock_cm:
+                        return _asyncio.run(endpoint(*args, **kwargs))
+
+                return await _anyio.to_thread.run_sync(_locked_async)
+
+            return run_async_compat
+
+        @functools.wraps(endpoint)
+        def run_locked(*args, **kwargs):
+            # Re-entrant call from an endpoint already holding the appropriate lock:
+            if (mode == "read" and _STATE_LOCK.holds_lock) or (mode == "write" and _STATE_LOCK.holds_write):
+                if _current_study() is not None:
+                    return endpoint(*args, **kwargs)
+
+            lock_cm = _STATE_LOCK.read_lock() if mode == "read" else _STATE_LOCK.write_lock()
+            with lock_cm:
                 request = next((a for a in (*args, *kwargs.values()) if hasattr(a, "load_power_factor")), None)
-                _study.load_pf = getattr(request, "load_power_factor", None)
-                _study.pf_used = False
-                _study.q_share = None
-                _study.tick_resolved = []
-                _study.renewables = None
                 assuming = next((a for a in (*args, *kwargs.values()) if hasattr(a, "assume_unit_sources")), None)
-                _study.assumed_sources = getattr(assuming, "assume_unit_sources", None) or None
-                try:
-                    result = asyncio.run(endpoint(*args, **kwargs))
-                    if _study.assumed_sources and isinstance(result, dict):
-                        # Said in the result: this study ran on facts assumed, not on the layer as it stands.
+                ctx = StudyContext(
+                    load_pf=getattr(request, "load_power_factor", None),
+                    pf_used=False,
+                    q_share=None,
+                    tick_resolved=[],
+                    renewables=None,
+                    assumed_sources=getattr(assuming, "assume_unit_sources", None) or None,
+                    first_tick_report=None,
+                )
+                with _study_scope(ctx):
+                    result = endpoint(*args, **kwargs)
+                    if ctx.assumed_sources and isinstance(result, dict):
                         result.setdefault("assumed_unit_sources", _assumed_sources())
-                    if _study.tick_resolved and isinstance(result, dict):
-                        # A day or an hour asked for as one moment: which moment was used.
-                        result.setdefault("timestamp_resolved", _study.tick_resolved)
-                    if _study.renewables and isinstance(result, dict):
-                        # Which units a renewable scaling applied to — or that none is known.
-                        result.setdefault("renewables_scaled", _study.renewables)
+                    if ctx.tick_resolved and isinstance(result, dict):
+                        result.setdefault("timestamp_resolved", ctx.tick_resolved)
+                    if ctx.renewables and isinstance(result, dict):
+                        result.setdefault("renewables_scaled", ctx.renewables)
                     return _echo_power_factor(_echo_network(result, args, kwargs))
-                finally:
-                    _holds_state.active = False
-                    _study.load_pf = None
-                    _study.tick_resolved = None
-                    _study.renewables = "off"
-                    _study.assumed_sources = None
 
-        return await anyio.to_thread.run_sync(locked)
+        return run_locked
 
-    return run_in_worker
+    return decorator
+
+
+_read_endpoint = _study_endpoint("read")
+_write_endpoint = _study_endpoint("write")
+_off_event_loop = _read_endpoint
 
 app.add_middleware(
     CORSMiddleware,
@@ -3585,14 +3133,12 @@ app.add_middleware(
 )
 
 
-@app.get("/")
-async def root():
+def root():
     """Tests if API is running. Returns a static hello so the frontend can confirm the backend is up."""
     return {"message": "Power-system digital twin backend is online"}
 
 
-@app.get("/health")
-async def health():
+def health():
     """Lightweight liveness/readiness probe for launchers and Docker healthchecks."""
     return {
         "status": "ok",
@@ -4131,9 +3677,8 @@ def _scale_renewables(net, factor: float, rows: list[tuple[str, int]] | None = N
             net[table].at[i, "max_p_mw"] = max(float(net[table].at[i, "p_mw"]), 0.0)
 
 
-@app.get("/api/network/semantics")
-@_off_event_loop
-async def network_semantics(network: str | None = None, about: str | None = None, element: str | None = None):
+@_read_endpoint
+def network_semantics(network: str | None = None, about: str | None = None, element: str | None = None):
     """What every element of the network is — buses (nominal voltage,
     substation), branches (ends, voltage, rating), units (energy source,
     control), the external grid and what carries its power — each fact with
@@ -4277,9 +3822,8 @@ async def network_semantics(network: str | None = None, about: str | None = None
     return {**out, "operating_point": _clock_moment()} if about == "loads" else out
 
 
-@app.get("/api/network/cim")
-@_off_event_loop
-async def network_cim(format: str = "xml", network: str | None = None):
+@_read_endpoint
+def network_cim(format: str = "xml", network: str | None = None):
     """The semantic layer as CIM (CIM100 namespace): RDF/XML (`xml`) or JSON-LD
     (`jsonld`), with the basis of each fact and where each value comes from
     in a namespace of CONDUCTOR's own (`cim_export.py`)."""
@@ -4307,9 +3851,8 @@ def _proposal_difference(network: str | None):
     return _semantics(None), _semantics(name), str(app_data.get("loaded_fingerprint") or "local"), name
 
 
-@app.get("/api/network/cim/package")
-@_off_event_loop
-async def network_cim_package():
+@_read_endpoint
+def network_cim_package():
     """The CIM model the network came from, losslessly: its profiles exactly as uploaded (the zip, untouched),
     and CONDUCTOR's additions as one more profile (`cim_export.additions_rdf_xml`: the facts the layer adds about
     the model's objects, by their own identifiers, with how each is known, and the feeders it infers). 404 for a
@@ -4405,9 +3948,8 @@ def _write_operator_changes(z) -> None:
                                                                        "loaded"))
 
 
-@app.get("/api/network/cim/operator")
-@_off_event_loop
-async def network_cim_operator(format: str = "xml"):
+@_read_endpoint
+def network_cim_operator(format: str = "xml"):
     """The operator's standing changes to the model as loaded (generator models, names) as a CIM difference: an IEC
     61970-552 difference model (`xml`), or its summary (`json`). Empty when nothing has been changed."""
     import cim_changes as cc
@@ -4424,9 +3966,8 @@ async def network_cim_operator(format: str = "xml"):
                     headers={"Content-Disposition": 'attachment; filename="operator-changes.xml"'})
 
 
-@app.get("/api/network/cim/moment")
-@_off_event_loop
-async def network_cim_moment(network: str | None = None, timestamp: str | None = None, source: str = "measurements",
+@_read_endpoint
+def network_cim_moment(network: str | None = None, timestamp: str | None = None, source: str = "measurements",
                              format: str = "xml"):
     """A moment of the clock as the CIM model states it: the network's operating point at that tick (the
     measurements allocated as every study does) as a CGMES SSH profile against its model (`xml`, the same mRIDs as
@@ -4460,9 +4001,8 @@ async def network_cim_moment(network: str | None = None, timestamp: str | None =
                     headers={"Content-Disposition": f'attachment; filename="moment-{ts.replace(":", "")}_SSH.xml"'})
 
 
-@app.get("/api/network/cim/solved")
-@_off_event_loop
-async def network_cim_solved(network: str | None = None, timestamp: str | None = None, source: str = "measurements",
+@_read_endpoint
+def network_cim_solved(network: str | None = None, timestamp: str | None = None, source: str = "measurements",
                              format: str = "xml"):
     """The network solved at a moment, as CGMES state variables (an SV profile against its model: each node's
     voltage and angle, the power at every terminal, the tap positions — the model's own identifiers for a network
@@ -4490,9 +4030,8 @@ async def network_cim_solved(network: str | None = None, timestamp: str | None =
                     headers={"Content-Disposition": f'attachment; filename="solved-{ts.replace(":", "")}_SV.xml"'})
 
 
-@app.get("/api/network/cim/proposal")
-@_off_event_loop
-async def network_cim_proposal(network: str, format: str = "xml"):
+@_read_endpoint
+def network_cim_proposal(network: str, format: str = "xml"):
     """A proposal as the change it makes to the CIM model: an IEC 61970-552 difference model (`xml`), or its summary
     and how its edits were translated (`json`). 404 when none could be made (the proposal is then studied by its
     edits)."""
@@ -4513,9 +4052,8 @@ async def network_cim_proposal(network: str, format: str = "xml"):
                     headers={"Content-Disposition": f'attachment; filename="{network}-cim-difference.xml"'})
 
 
-@app.get("/api/network/cim/difference")
-@_off_event_loop
-async def network_cim_difference(network: str | None = None, format: str = "xml"):
+@_read_endpoint
+def network_cim_difference(network: str | None = None, format: str = "xml"):
     """A proposal as a CIM difference model against the base (IEC 61970-552, the way CGMES exchanges changes:
     forward and reverse differences), or (`format=summary`) what it changes in the CIM layer, element by
     element, in words."""
@@ -4534,18 +4072,6 @@ async def network_cim_difference(network: str | None = None, format: str = "xml"
                     headers={"Content-Disposition": f'attachment; filename="conductor-{name}-difference.xml"'})
 
 
-class CimLinksRequest(BaseModel):
-    """Texts from a study's result that may name elements, each with a kind hint (bus, branch, unit, load or
-    none), in the result's order; `network`: the proposal the study ran on (none: the base). `moment`:
-    {timestamp, data_source} — the one moment the study ran at, on the base network's own demand (the agent
-    sends it only then: no load scaling, no proposal, no option), for the MW at that moment."""
-    names: list[list] = []
-    network: str | None = None
-    moment: dict | None = None
-    # What the study's arguments name — the element studied (an outage, a bus, units left out): texts with a kind
-    # hint, and elements by type and index ({"type": "line", "index": 10}). Linked first, marked "studied".
-    studied: list[list] = []
-    refs: list[dict] = []
 
 
 _DEMAND_CACHE_SIZE = 64
@@ -4569,10 +4095,11 @@ def _demand_at(network: str | None, moment: dict | None) -> tuple[dict | None, d
     # and each reading copies the network.
     base = _net_for(None)
     key = (app_data.get("loaded_fingerprint"), id(base), ts, label, _data_key())
-    cache = app_data.setdefault("_demand_cache", {})
-    if key in cache:
-        demand = cache[key]
-        return dict(demand), {"timestamp": ts, "data_source": label, "data_key": key[-1]}
+    with _CACHE_LOCK:
+        cache = app_data.setdefault("_demand_cache", {})
+        if key in cache:
+            demand = cache[key]
+            return dict(demand), {"timestamp": ts, "data_source": label, "data_key": key[-1]}
     net = copy.deepcopy(base)
     try:
         if ts == nom.NOMINAL:
@@ -4584,9 +4111,11 @@ def _demand_at(network: str | None, moment: dict | None) -> tuple[dict | None, d
     except (HTTPException, nom.NominalError, KeyError, ValueError):
         return None, None
     demand = {int(i): float(p) for i, p in net.load["p_mw"].items() if pd.notna(p)}
-    if len(cache) >= _DEMAND_CACHE_SIZE:
-        cache.pop(next(iter(cache)))                    # the oldest first
-    cache[key] = demand
+    with _CACHE_LOCK:
+        cache = app_data.setdefault("_demand_cache", {})
+        if len(cache) >= _DEMAND_CACHE_SIZE:
+            cache.pop(next(iter(cache)))                    # the oldest first
+        cache[key] = demand
     return dict(demand), {"timestamp": ts, "data_source": label, "data_key": key[-1]}
 
 
@@ -4596,9 +4125,8 @@ def _resolved(facts: dict, network: str | None, targets: list[dict], demand: dic
     return sem.context(net, facts, targets, demand)
 
 
-@app.post("/api/network/cim/links")
-@_off_event_loop
-async def network_cim_links(request: CimLinksRequest):
+@_read_endpoint
+def network_cim_links(request: CimLinksRequest):
     """Links from a study's result to the CIM layer: the elements its texts name (at most `semantics.MAX_LINKED`),
     each by its mRID, with the layer's version (`semantics.layer_version`) — and what the layer says each is, for
     the agent's copy of the result only (`semantics.context`). The result as logged keeps the links; whatever
@@ -4624,9 +4152,8 @@ async def network_cim_links(request: CimLinksRequest):
             **({"moment": moment} if moment else {})}
 
 
-@app.get("/api/network/cim/resolve")
-@_off_event_loop
-async def network_cim_resolve(mrids: str = "", version: str | None = None, network: str | None = None,
+@_read_endpoint
+def network_cim_resolve(mrids: str = "", version: str | None = None, network: str | None = None,
                               timestamp: str | None = None, data_source: str | None = None,
                               data_key: str | None = None):
     """What the CIM layer says now about the elements a study's links name (`mrids`, comma-separated), and
@@ -4657,17 +4184,10 @@ async def network_cim_resolve(mrids: str = "", version: str | None = None, netwo
             **({"moment": moment} if moment else {}), **({"demand": demand_note} if demand_note else {})}
 
 
-class DeclarationRequest(BaseModel):
-    """What the network does not state, declared by the operator: units'
-    energy sources [{unit, source}] and loads' categories [{load, category}]
-    ('unknown' withdraws one); `reset` withdraws all."""
-    units: list[dict] = []
-    loads: list[dict] = []
-    reset: bool = False
 
 
-@app.post("/api/network/declare")
-async def declare_units(request: DeclarationRequest):
+@_write_endpoint
+def declare_units(request: DeclarationRequest):
     """Declare what drives units the network does not describe (kept for this
     network, like renames). Returns the units by source afterwards."""
     with _STATE_LOCK:
@@ -4721,9 +4241,8 @@ def _find_element(net, name, wanted: tuple[str, ...]) -> "rv.Match":
     return found
 
 
-@app.get("/api/network/resolve")
-@_off_event_loop
-async def resolve_name(name: str, network: str | None = None, kinds: str = "bus,line,trafo", facts: bool = False):
+@_read_endpoint
+def resolve_name(name: str, network: str | None = None, kinds: str = "bus,line,trafo", facts: bool = False):
     """The bus, line, transformer, unit or load a name means (`resolve.find` /
     `find_unit`) — the one lookup every study uses, for a caller that has only
     a name: {element_type, index, name, how}. Nothing found is 404 with the
@@ -4762,9 +4281,8 @@ async def resolve_name(name: str, network: str | None = None, kinds: str = "bus,
     return out
 
 
-@app.get("/api/network/tables")
-@_off_event_loop
-async def network_tables(network: str | None = None, tables: str = ""):
+@_read_endpoint
+def network_tables(network: str | None = None, tables: str = ""):
     """The network's own data tables — pandapower's standard element tables,
     uninterpreted (`raw_tables`) — of the network loaded or a proposal. The
     baseline the semantic layer is measured against (`CONDUCTOR_ONTOLOGY=tables`):
@@ -4779,9 +4297,8 @@ async def network_tables(network: str | None = None, tables: str = ""):
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
-@app.get("/api/network/topology")
-@_off_event_loop
-async def network_topology(network: str | None = None):
+@_read_endpoint
+def network_topology(network: str | None = None):
     """Buses and branches of the network currently loaded — or of a proposal
     (`?network=<id>`), whose buses and branches added by its edits carry
     `"added": true`.
@@ -4872,8 +4389,8 @@ async def network_topology(network: str | None = None):
     }
 
 
-@app.get("/api/grid_constants")
-async def get_grid_constants_endpoint():
+@_read_endpoint
+def get_grid_constants_endpoint():
     """Return grid metadata for the currently loaded network.
 
     The agent's config.py fetches this on every turn so the system prompt
@@ -4951,8 +4468,8 @@ async def get_grid_constants_endpoint():
     }
 
 
-@app.get("/api/time/current")
-async def get_current_time():
+@_read_endpoint
+def get_current_time():
     """Return the timestamp the simulation is currently working on.
 
     Used by the frontend on page load to initialize the Simulation Time
@@ -4962,8 +4479,8 @@ async def get_current_time():
     return {"current_timestamp": app_data["timestamps"][app_data["current_index"]]}
 
 
-@app.get("/api/time/timeline")
-async def get_timeline():
+@_read_endpoint
+def get_timeline():
     """Return the full measurement timeline plus the forecast horizon.
 
     Powers the sidebar time scrubber: the measurement timestamps are the
@@ -4992,14 +4509,10 @@ async def get_timeline():
     }
 
 
-class FollowMeasuredRequest(BaseModel):
-    """Substations whose voltage-controlled units should follow the measured
-    reactive generation instead (switched to fixed Q)."""
-    substations: list[str] = []
 
 
-@app.post("/api/generators/follow_measured")
-async def follow_measured_reactive(request: FollowMeasuredRequest):
+@_write_endpoint
+def follow_measured_reactive(request: FollowMeasuredRequest):
     """Switch the voltage-controlled units at these substations to fixed Q, so
     the measured reactive generation is used at every tick that has it; their
     fixed value (the substation's median measured Q) applies where it is
@@ -5071,8 +4584,8 @@ def _template_csv(hours: int = 1) -> str:
     return "\n".join(rows) + "\n"
 
 
-@app.get("/api/data/template")
-async def data_template(hours: int = 1):
+@_read_endpoint
+def data_template(hours: int = 1):
     """A CSV to start an upload from, for the loaded network: every substation
     name it expects, the loaded data's first hour as example values, and the
     optional reactive columns."""
@@ -5082,25 +4595,23 @@ async def data_template(hours: int = 1):
                     headers={"Content-Disposition": f'attachment; filename="conductor_template_{name}.csv"'})
 
 
-@app.get("/api/data/quality")
-async def data_quality():
+@_read_endpoint
+def data_quality():
     """What the loaded datasets look like: reactive columns, coverage, and
     anything implausible (data_quality.py). Never changes the data."""
     return {"measurements": _data_quality("measurements"), "forecasts": _data_quality("forecasts")}
 
 
-class ScenarioRequest(BaseModel):
-    name: str
 
 
-@app.get("/api/scenario")
-async def get_scenario():
+@_read_endpoint
+def get_scenario():
     """What is loaded (Resume or a demo) and what can be loaded."""
     return _scenario_payload()
 
 
-@app.post("/api/scenario")
-async def set_scenario(request: ScenarioRequest):
+@_write_endpoint
+def set_scenario(request: ScenarioRequest):
     """Load a scenario. Demos never touch the uploaded network and data, so
     Resume stays available; each network keeps its own saved proposals and
     assumptions. The choice is remembered for the next start."""
@@ -5125,14 +4636,10 @@ async def set_scenario(request: ScenarioRequest):
         return _scenario_payload()
 
 
-class ForgetRequest(BaseModel):
-    """Clear what is saved for a scenario's network: renames, costs, unit
-    models, the load power factor and its proposals."""
-    name: str
 
 
-@app.post("/api/scenario/forget")
-async def forget_scenario_changes(request: ForgetRequest):
+@_write_endpoint
+def forget_scenario_changes(request: ForgetRequest):
     """Start fresh on a scenario's network. When it is the one loaded, the
     session goes back to the network as loaded too."""
     networks = ((_read_json(_SCENARIO_FILE) if os.path.isfile(_SCENARIO_FILE) else None) or {}).get("networks") or {}
@@ -5162,17 +4669,6 @@ async def forget_scenario_changes(request: ForgetRequest):
         return _scenario_payload()
 
 
-class AssumptionsRequest(BaseModel):
-    """Change the session's study assumptions. `load_power_factor` None goes
-    back to the default."""
-    load_power_factor: float | None = None
-
-    @field_validator("load_power_factor")
-    @classmethod
-    def _valid(cls, value):
-        if value is not None and not (LOAD_PF_MIN <= value <= 1.0):
-            raise ValueError(f"load_power_factor must be between {LOAD_PF_MIN} and 1.0 (lagging).")
-        return value
 
 
 def _assumptions_key() -> str:
@@ -5206,11 +4702,14 @@ def _data_key() -> str:
     stamped with an older key was computed on other data."""
     m, f = app_data.get("measurements") or {}, app_data.get("forecasts") or {}
     marker = (id(m), len(m), id(f), len(f))
-    cached = app_data.get("_data_key_cache")
-    if not cached or cached[0] != marker:
-        cached = (marker, f"{_dataset_key(m)}-{_dataset_key(f)}")
-        app_data["_data_key_cache"] = cached
-    return cached[1]
+    with _CACHE_LOCK:
+        cached = app_data.get("_data_key_cache")
+        if cached and cached[0] == marker:
+            return cached[1]
+    val = f"{_dataset_key(m)}-{_dataset_key(f)}"
+    with _CACHE_LOCK:
+        app_data["_data_key_cache"] = (marker, val)
+    return val
 
 
 def _renamed_measurement_rows() -> dict:
@@ -5241,14 +4740,16 @@ def _cim_layer_summary() -> dict:
     if loaded is None:
         return {}
     key = (app_data.get("loaded_fingerprint"), json.dumps([declared, categories], sort_keys=True))
-    cached = app_data.get("_cim_summary")
-    if cached and cached[0] == key:
-        return cached[1]
+    with _CACHE_LOCK:
+        cached = app_data.get("_cim_summary")
+        if cached and cached[0] == key:
+            return cached[1]
     profile = (app_data.get("grid_profile") or {}).get("unit_sources") or {}
     unknown = sum(1 for table in ("gen", "sgen") for i in loaded[table].index
                   if sem.unit_source(loaded, table, i, declared, profile, cim=_cim_model())["basis"] == sem.UNKNOWN)
     out = {"declared": len(declared) + len(categories), "units_unknown": unknown}
-    app_data["_cim_summary"] = (key, out)
+    with _CACHE_LOCK:
+        app_data["_cim_summary"] = (key, out)
     return out
 
 
@@ -5270,14 +4771,14 @@ def _assumptions_payload() -> dict:
                    "the nominal point keeps the case's own reactive power."}}
 
 
-@app.get("/api/assumptions")
-async def get_assumptions():
+@_read_endpoint
+def get_assumptions():
     """The session's study assumptions (today: the load power factor)."""
     return _assumptions_payload()
 
 
-@app.post("/api/assumptions")
-async def set_assumptions(request: AssumptionsRequest):
+@_write_endpoint
+def set_assumptions(request: AssumptionsRequest):
     """Set (or, with null, reset) the session's load power factor. Kept for
     this network across a restart, like a proposal."""
     with _STATE_LOCK:
@@ -5289,13 +4790,6 @@ async def set_assumptions(request: AssumptionsRequest):
     return out
 
 
-class GeneratorModelRequest(BaseModel):
-    """Change how units are modelled (generators.py). `changes`: one object per
-    unit — unit, and any of control, vm_pu, pf, absorbing, q_min_mvar,
-    q_max_mvar, dispatchable. `reset` takes every unit back to how it was
-    loaded."""
-    changes: list[dict] = []
-    reset: bool = False
 
 
 def _renames_now() -> dict:
@@ -5388,14 +4882,14 @@ def _generators_payload() -> dict:
     }
 
 
-@app.get("/api/generators")
-async def get_generators():
+@_read_endpoint
+def get_generators():
     """Every unit of the loaded network and how it is modelled now."""
     return _generators_payload()
 
 
-@app.post("/api/generators")
-async def set_generators(request: GeneratorModelRequest):
+@_write_endpoint
+def set_generators(request: GeneratorModelRequest):
     """Change units' models (or reset them all). Applied to the network as
     loaded; proposals are re-checked; kept for this network across a restart."""
     with _STATE_LOCK:
@@ -5420,14 +4914,6 @@ async def set_generators(request: GeneratorModelRequest):
     return out
 
 
-class CostsRequest(BaseModel):
-    """Change what units cost (costs.py). `changes`: one object per unit —
-    unit, and any of cost_eur_per_h, cost_eur_per_mwh, cost_eur_per_mw2h,
-    up_eur_per_mwh, down_eur_per_mwh, q_eur_per_mvarh (units), q_band_tan_phi,
-    q_penalty_eur_per_mvarh (the external grid) — null = back to the default.
-    `reset` takes every unit back to its default."""
-    changes: list[dict] = []
-    reset: bool = False
 
 
 def _costs_payload() -> dict:
@@ -5467,14 +4953,14 @@ def _costs_payload() -> dict:
     }
 
 
-@app.get("/api/costs")
-async def get_costs():
+@_read_endpoint
+def get_costs():
     """Every unit's production and redispatch costs, and where each comes from."""
     return _costs_payload()
 
 
-@app.post("/api/costs")
-async def set_costs(request: CostsRequest):
+@_write_endpoint
+def set_costs(request: CostsRequest):
     """Change units' costs (or reset them all). Kept for this network across a restart."""
     with _STATE_LOCK:
         loaded = app_data.get("net_loaded")
@@ -5495,13 +4981,6 @@ async def set_costs(request: CostsRequest):
         return _costs_payload()
 
 
-class NamesRequest(BaseModel):
-    """Rename elements (naming.py). `changes`: one object per element —
-    element_type (bus, line, trafo, load, gen, sgen), element (any label
-    results show, or its index) and name (empty: back to the name as loaded).
-    `reset` restores every name as loaded."""
-    changes: list[dict] = []
-    reset: bool = False
 
 
 def _names_payload() -> dict:
@@ -5513,14 +4992,14 @@ def _names_payload() -> dict:
                        "relabelled with it. Kept for this network across restarts."}
 
 
-@app.get("/api/names")
-async def get_names():
+@_read_endpoint
+def get_names():
     """Every nameable element: its name now and whether it was renamed."""
     return _names_payload()
 
 
-@app.post("/api/names")
-async def set_names(request: NamesRequest):
+@_write_endpoint
+def set_names(request: NamesRequest):
     """Rename elements (or restore every name as loaded)."""
     with _STATE_LOCK:
         if app_data.get("net_loaded") is None:
@@ -5558,26 +5037,21 @@ def _settings_snapshot() -> dict:
     }
 
 
-@app.get("/api/settings")
-async def get_settings():
+@_read_endpoint
+def get_settings():
     """The session's settings (load power factor, generator models, unit
     costs, names) as stored: the app compares them before and after an answer."""
     return _settings_snapshot()
 
 
-class SettingsRevertRequest(BaseModel):
-    """Undo what one answer changed: the settings before it and after it.
-    Only the items that differ between the two are put back."""
-    before: dict
-    after: dict
 
 
 def _flat_names(model: dict | None) -> dict:
     return {f"{table}:{key}": name for table, names in (model or {}).items() for key, name in (names or {}).items()}
 
 
-@app.post("/api/settings/revert")
-async def revert_settings(request: SettingsRevertRequest):
+@_write_endpoint
+def revert_settings(request: SettingsRevertRequest):
     """Put back what an answer changed — only if each of those settings is
     still as the answer left it; otherwise nothing changes (409), so a later
     change made by hand is never overwritten."""
@@ -5654,17 +5128,10 @@ async def revert_settings(request: SettingsRevertRequest):
         return {"reverted": reverted, "settings": _settings_snapshot(), "proposals_dropped": dropped}
 
 
-class DataSeriesRequest(BaseModel):
-    """What the data viewer asks for: one dataset, system totals, and the
-    substations named in `substations` (none by default)."""
-    data_source: str = "measurements"
-    substations: list[str] = []
-    max_points: int = 2000
 
 
-@app.post("/api/data/series")
-@_off_event_loop
-async def data_series(request: DataSeriesRequest):
+@_read_endpoint
+def data_series(request: DataSeriesRequest):
     """The loaded measurement or forecast series, for the UI's data viewer.
 
     Raw data as it was loaded — consumption and production per substation, no
@@ -5736,17 +5203,8 @@ def _nominal_for_series(wanted: set) -> dict | None:
     }
 
 
-class SyntheticPreviewRequest(BaseModel):
-    """Settings to preview: the ones to change; the rest stay as they are now."""
-    settings: dict = {}
-    max_points: int = 700
 
 
-class SyntheticRequest(SyntheticPreviewRequest):
-    """Generate the synthetic data again. `reset`: with the settings the
-    network loads with; `replace`: confirms replacing uploaded data."""
-    reset: bool = False
-    replace: bool = False
 
 
 def _thin(timestamps: list, *series: list, max_points: int) -> tuple:
@@ -5754,18 +5212,16 @@ def _thin(timestamps: list, *series: list, max_points: int) -> tuple:
     return (stride, timestamps[::stride], *(s[::stride] for s in series))
 
 
-@app.get("/api/data/synthetic")
-@_off_event_loop
-async def synthetic_data():
+@_read_endpoint
+def synthetic_data():
     """How the synthetic data are generated: the settings in use, those the
     network loads with, the choices, and units drawn with a shape their
     declared source no longer has."""
     return _synthetic_payload()
 
 
-@app.post("/api/data/synthetic/preview")
-@_off_event_loop
-async def synthetic_preview(request: SyntheticPreviewRequest):
+@_read_endpoint
+def synthetic_preview(request: SyntheticPreviewRequest):
     """The system totals the settings would give (nothing changes), beside the data in use."""
     syn = app_data.get("synthetic")
     if not syn or app_data.get("net") is None:
@@ -5794,9 +5250,8 @@ async def synthetic_preview(request: SyntheticPreviewRequest):
             "current": current}
 
 
-@app.post("/api/data/synthetic")
-@_off_event_loop
-async def synthetic_generate(request: SyntheticRequest):
+@_write_endpoint
+def synthetic_generate(request: SyntheticRequest):
     """Generate the measurements and the forecast again, with the settings
     given (or, `reset`, those the network loads with) and the units' shapes as
     their sources are now. Kept for this network across restarts. Uploaded
@@ -5824,9 +5279,8 @@ async def synthetic_generate(request: SyntheticRequest):
             **_synthetic_payload()}
 
 
-@app.post("/api/time/advance")
-@_off_event_loop
-async def advance_time(request: AdvanceTimeRequest = AdvanceTimeRequest()):
+@_write_endpoint
+def advance_time(request: AdvanceTimeRequest = AdvanceTimeRequest()):
     """Advance the simulation clock by one tick (typically 15 minutes).
 
     If ``request.target_timestamp`` is provided, jump directly to that
@@ -5857,9 +5311,8 @@ async def advance_time(request: AdvanceTimeRequest = AdvanceTimeRequest()):
     return {"status": "finished", "message": "No more timestamps"}
 
 
-@app.post("/api/data/upload")
-@_off_event_loop
-async def upload_timeseries(
+@_write_endpoint
+def upload_timeseries(
     file: UploadFile = File(...),
     kind: str = Form("measurements"),
     overwrite: bool = Form(False),
@@ -5923,7 +5376,7 @@ async def upload_timeseries(
                 },
             }
 
-    content = await file.read()
+    content = file.file.read()
     _check_upload_size(content, "The uploaded file")
     # Parsed before anything is written: a file that fails to parse must not
     # replace the one the next restart would load.
@@ -6015,9 +5468,8 @@ async def upload_timeseries(
     }
 
 
-@app.post("/api/network/upload")
-@_off_event_loop
-async def upload_network(
+@_write_endpoint
+def upload_network(
     file: UploadFile = File(...),
     convert_gen_to_sgen: bool = Form(True),
     tap_policy: str = Form("current"),
@@ -6041,7 +5493,7 @@ async def upload_network(
         ``status``, ``n_buses``, ``n_lines``, ``n_trafos``,
         ``first_timestamp``, ``bus_names`` (first 30), ``note``.
     """
-    content = await file.read()
+    content = file.file.read()
     _check_upload_size(content, "The uploaded file")
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -6275,9 +5727,8 @@ async def upload_network(
     }
 
 
-@app.post("/api/network/upload_advanced_admittance")
-@_off_event_loop
-async def upload_advanced_admittance(
+@_write_endpoint
+def upload_advanced_admittance(
     core_file: UploadFile = File(...),
     meta_file: UploadFile = File(...),
     overwrite: bool = Form(False),
@@ -6301,8 +5752,8 @@ async def upload_advanced_admittance(
             "message": "Advanced admittance data is already uploaded. Uploading again will replace it.",
         }
 
-    core_content = await core_file.read()
-    meta_content = await meta_file.read()
+    core_content = core_file.file.read()
+    meta_content = meta_file.file.read()
     _check_upload_size(core_content, "The admittance core file")
     _check_upload_size(meta_content, "The admittance metadata file")
     if not core_content or not meta_content:
@@ -6351,9 +5802,8 @@ async def upload_advanced_admittance(
     }
 
 
-@app.post("/api/network/reset_active")
-@_off_event_loop
-async def reset_active_network(request: ResetActiveNetworkRequest = ResetActiveNetworkRequest()):
+@_write_endpoint
+def reset_active_network(request: ResetActiveNetworkRequest = ResetActiveNetworkRequest()):
     """Reload active in-memory state from a YAML profile without restarting the backend."""
     profile_name = (request.profile_name or DEFAULT_GRID_PROFILE).strip().lower()
     if not profile_name:
@@ -6402,9 +5852,8 @@ async def reset_active_network(request: ResetActiveNetworkRequest = ResetActiveN
     }
 
 
-@app.post("/api/network/snapshot")
-@_off_event_loop
-async def network_snapshot(request: _TimeseriesRequest = _TimeseriesRequest()):
+@_read_endpoint
+def network_snapshot(request: _TimeseriesRequest = _TimeseriesRequest()):
     """Return the network state at a timestamp.
 
     Loads and generator set-points come from the measurement-assigned tables.
@@ -7347,9 +6796,8 @@ def _build_conditional_bins(
         )
 
 
-@app.post("/api/grid/rsa")
-@_off_event_loop
-async def run_security_assessment(request: GridRequest):
+@_read_endpoint
+def run_security_assessment(request: GridRequest):
     """Real-Time Security Assessment on the current timestamp.
 
     Pipeline
@@ -7388,9 +6836,8 @@ async def run_security_assessment(request: GridRequest):
     return _run_rsa_snapshot(current_ts, request)
 
 
-@app.post("/api/rsa/historical_risk")
-@_off_event_loop
-async def compute_historical_risk(request: HistoricalRiskRequest):
+@_read_endpoint
+def compute_historical_risk(request: HistoricalRiskRequest):
     """Empirical risk statistics over a historical window.
 
     Exceedance / near-miss statistics, the worst episodes, a duration curve
@@ -7674,9 +7121,8 @@ def _fast_runpp(net, *, recycle_pq: bool = False) -> None:
     pp.runpp(net, algorithm="nr", numba=False)
 
 
-@app.post("/api/rsa/worst_case")
-@_off_event_loop
-async def worst_case_scan(request: WorstCaseRequest):
+@_read_endpoint
+def worst_case_scan(request: WorstCaseRequest):
     """Scan timestamps for the worst-case grid operating point.
 
     Iterates through timestamps **without** mutating ``app_data["current_index"]``.
@@ -7981,9 +7427,8 @@ def _scan_one_scenario(
     }
 
 
-@app.post("/api/rsa/scan_scenarios")
-@_off_event_loop
-async def scan_scenarios_endpoint(request: ScanScenariosRequest):
+@_read_endpoint
+def scan_scenarios_endpoint(request: ScanScenariosRequest):
     """Run RSA across a time range for multiple sgen scaling factors in parallel.
 
     Each scenario (sgen_scale) is scanned in its own thread — the scans are
@@ -8218,9 +7663,8 @@ def _run_envelope_point(
     }
 
 
-@app.post("/api/rsa/probabilistic")
-@_off_event_loop
-async def probabilistic_rsa(request: ProbabilisticRSARequest):
+@_read_endpoint
+def probabilistic_rsa(request: ProbabilisticRSARequest):
     """Monte Carlo probabilistic security assessment at the current timestamp.
 
     Draws ``n_samples`` Latin Hypercube samples of generation/load uncertainty.
@@ -8537,9 +7981,8 @@ def _resolve_element(net, etype: str, tbl, name: str) -> tuple[int, str]:
     return found.idx, found.label
 
 
-@app.post("/api/grid/element_timeseries")
-@_off_event_loop
-async def element_timeseries_scan(request: ElementTimeseriesRequest):
+@_read_endpoint
+def element_timeseries_scan(request: ElementTimeseriesRequest):
     """Scan a time range and return the evolution of one specific element.
 
     Iterates through timestamps in [start, end) **without** mutating
@@ -8735,9 +8178,8 @@ def _restoring_ties(intact, network: str | None, element_type: str, element_inde
         return []
 
 
-@app.post("/api/contingency/simulate")
-@_off_event_loop
-async def simulate_contingency(request: ContingencyRequest):
+@_read_endpoint
+def simulate_contingency(request: ContingencyRequest):
     """Single-element N-1 outage simulation *without* corrective action.
 
     Takes one specific line or transformer out of service, runs the
@@ -9105,9 +8547,8 @@ def _n1_sweep(net_copy, current_ts: str, vm_lower: float, vm_upper: float,
             "total_outages_disconnecting_load": len(disconnecting), "outages_disconnecting_load": disconnecting}
 
 
-@app.post("/api/contingency/simulate_all")
-@_off_event_loop
-async def simulate_all_contingencies(request: ContingencySweepRequest):
+@_read_endpoint
+def simulate_all_contingencies(request: ContingencySweepRequest):
     """Full N-1 sweep in a single backend call.
 
     Equivalent to calling ``/api/contingency/simulate`` once per line and
@@ -9209,9 +8650,115 @@ async def simulate_all_contingencies(request: ContingencySweepRequest):
     }
 
 
-@app.post("/api/contingency/optimize")
-@_off_event_loop
-async def optimize_contingency(request: ContingencyOptimizeRequest):
+def _solve_with_relaxation_fallback(model_opt, results_opt):
+    """Inspect a Pyomo solve result; when non-optimal, invoke the convex
+    relaxation (`_second_look`) to either prove infeasibility or recover an
+    optimal dispatch from the relaxation start.
+
+    Shared by `optimize_contingency` and `optimise_flexibility` (primary and
+    exchange-capped solves).
+    """
+    tc = getattr(getattr(results_opt, "solver", None), "termination_condition", None)
+    look, found_by_relaxation = None, False
+    if tc != TerminationCondition.optimal:
+        look = _second_look(model_opt)
+        if look["verdict"] == rx.FOUND:
+            model_opt, tc, found_by_relaxation = look["model"], TerminationCondition.optimal, True
+    return model_opt, tc, look, found_by_relaxation
+
+
+def _build_robust_risk_metrics(
+    eval_before: dict,
+    eval_after_operational: dict | None,
+    eval_after_validation: dict | None,
+    base_sgen_p,
+    p_ceiling_after,
+    *,
+    fallback_after_to_operational: bool = True,
+) -> dict:
+    """Assemble the unified pre/post risk & curtailment telemetry dict shared by
+    both modes (`heuristic` and `scenario`) of `robust_flexibility`."""
+    def _opt_round(d: dict | None, key: str):
+        return round(float(d[key]), 4) if d is not None else None
+
+    def _opt_map(d: dict | None, key: str) -> dict:
+        return d[key] if d is not None else {}
+
+    p_any_before = float(eval_before["p_any"])
+    p_any_after_op = float(eval_after_operational["p_any"]) if eval_after_operational is not None else None
+    p_any_after_val = float(eval_after_validation["p_any"]) if eval_after_validation is not None else None
+    p_any_after = p_any_after_val if p_any_after_val is not None else (
+        p_any_after_op if fallback_after_to_operational else None
+    )
+
+    headline = (
+        eval_after_validation
+        if eval_after_validation is not None
+        else (eval_after_operational if fallback_after_to_operational else None)
+    )
+
+    def _pick_map(key: str) -> dict:
+        if eval_after_validation is not None and eval_after_validation.get(key):
+            return eval_after_validation[key]
+        if fallback_after_to_operational and eval_after_operational is not None:
+            return eval_after_operational.get(key, {})
+        return _opt_map(headline, key)
+
+    return {
+        "p_any_violation_before": round(p_any_before, 4),
+        "p_any_violation_after": round(p_any_after, 4) if p_any_after is not None else None,
+        "p_any_violation_after_operational": round(p_any_after_op, 4) if p_any_after_op is not None else None,
+        "p_any_violation_after_fair_ab": round(p_any_after_op, 4) if p_any_after_op is not None else None,
+        "p_any_violation_after_validation": round(p_any_after_val, 4) if p_any_after_val is not None else None,
+        "p_any_bus_overvoltage_before": round(float(eval_before["p_any_bus_over"]), 4),
+        "p_any_bus_undervoltage_before": round(float(eval_before["p_any_bus_under"]), 4),
+        "p_any_bus_overvoltage_after": _opt_round(headline, "p_any_bus_over"),
+        "p_any_bus_undervoltage_after": _opt_round(headline, "p_any_bus_under"),
+        "p_any_bus_overvoltage_after_operational": _opt_round(eval_after_operational, "p_any_bus_over"),
+        "p_any_bus_undervoltage_after_operational": _opt_round(eval_after_operational, "p_any_bus_under"),
+        "p_any_bus_overvoltage_after_fair_ab": _opt_round(eval_after_operational, "p_any_bus_over"),
+        "p_any_bus_undervoltage_after_fair_ab": _opt_round(eval_after_operational, "p_any_bus_under"),
+        "p_any_bus_overvoltage_after_validation": _opt_round(eval_after_validation, "p_any_bus_over"),
+        "p_any_bus_undervoltage_after_validation": _opt_round(eval_after_validation, "p_any_bus_under"),
+        "bus_violation_probability_before": eval_before["bus_violation_probability"],
+        "bus_overvoltage_probability_before": eval_before["bus_overvoltage_probability"],
+        "bus_undervoltage_probability_before": eval_before["bus_undervoltage_probability"],
+        "line_violation_probability_before": eval_before["line_violation_probability"],
+        "trafo_violation_probability_before": eval_before["trafo_violation_probability"],
+        "bus_violation_probability_after": _pick_map("bus_violation_probability"),
+        "bus_overvoltage_probability_after": _pick_map("bus_overvoltage_probability"),
+        "bus_undervoltage_probability_after": _pick_map("bus_undervoltage_probability"),
+        "line_violation_probability_after": _pick_map("line_violation_probability"),
+        "trafo_violation_probability_after": _pick_map("trafo_violation_probability"),
+        "bus_violation_probability_after_operational": _opt_map(eval_after_operational, "bus_violation_probability"),
+        "bus_overvoltage_probability_after_operational": _opt_map(eval_after_operational, "bus_overvoltage_probability"),
+        "bus_undervoltage_probability_after_operational": _opt_map(eval_after_operational, "bus_undervoltage_probability"),
+        "line_violation_probability_after_operational": _opt_map(eval_after_operational, "line_violation_probability"),
+        "trafo_violation_probability_after_operational": _opt_map(eval_after_operational, "trafo_violation_probability"),
+        "bus_violation_probability_after_fair_ab": _opt_map(eval_after_operational, "bus_violation_probability"),
+        "bus_overvoltage_probability_after_fair_ab": _opt_map(eval_after_operational, "bus_overvoltage_probability"),
+        "bus_undervoltage_probability_after_fair_ab": _opt_map(eval_after_operational, "bus_undervoltage_probability"),
+        "line_violation_probability_after_fair_ab": _opt_map(eval_after_operational, "line_violation_probability"),
+        "trafo_violation_probability_after_fair_ab": _opt_map(eval_after_operational, "trafo_violation_probability"),
+        "bus_violation_probability_after_validation": _opt_map(eval_after_validation, "bus_violation_probability"),
+        "bus_overvoltage_probability_after_validation": _opt_map(eval_after_validation, "bus_overvoltage_probability"),
+        "bus_undervoltage_probability_after_validation": _opt_map(eval_after_validation, "bus_undervoltage_probability"),
+        "line_violation_probability_after_validation": _opt_map(eval_after_validation, "line_violation_probability"),
+        "trafo_violation_probability_after_validation": _opt_map(eval_after_validation, "trafo_violation_probability"),
+        "expected_curtailment_mw_before": round(float(eval_before["expected_curtailment_mw"]), 4),
+        "expected_curtailment_mw_after": _opt_round(headline, "expected_curtailment_mw"),
+        "expected_curtailment_mw_after_operational": _opt_round(eval_after_operational, "expected_curtailment_mw"),
+        "expected_curtailment_mw_after_fair_ab": _opt_round(eval_after_operational, "expected_curtailment_mw"),
+        "expected_curtailment_mw_after_validation": _opt_round(eval_after_validation, "expected_curtailment_mw"),
+        "deterministic_setpoint_curtailment_mw_post_opf": (
+            float(np.maximum(base_sgen_p - p_ceiling_after, 0.0).sum()) if len(base_sgen_p) > 0 else 0.0
+        ),
+        "risk_comparison_mode": "fair_ab_paired_common_random_numbers_with_validation_split",
+    }
+
+
+@_read_endpoint
+def optimize_contingency(request: ContingencyOptimizeRequest):
     """Take one line or transformer out, then find a dispatch that clears the
     violations of the grid without it.
 
@@ -9328,7 +8875,6 @@ async def optimize_contingency(request: ContingencyOptimizeRequest):
     if results_opt is None:
         raise HTTPException(status_code=500, detail=_SOLVER_RAISED)
 
-    tc = getattr(results_opt.solver, "termination_condition", None)
     outage = {"element_type": request.element_type, "element_index": request.element_index,
               "element": (_line_display_name if request.element_type == "line" else _trafo_display_name)(
                   net_copy, request.element_index)}
@@ -9336,22 +8882,15 @@ async def optimize_contingency(request: ContingencyOptimizeRequest):
     # on the connection (the flexibility study solves again under it too).
     exchange_cap = _physical_exchange_cap()
     uncapped = None
-    # No dispatch from the power flow: proof that none exists, or a second
-    # start from the convex relaxation (relaxation.second_look).
-    look, found_by_relaxation = None, False
-    if tc != TerminationCondition.optimal:
-        look = _second_look(model_opt)
-        if look["verdict"] == rx.FOUND:
-            model_opt, tc, found_by_relaxation = look["model"], TerminationCondition.optimal, True
+    model_opt, tc, look, found_by_relaxation = _solve_with_relaxation_fallback(model_opt, results_opt)
     if tc == TerminationCondition.optimal:
         uncapped = _exchange_of(model_opt)
         capped, capped_model = solve_constrained_slack_scenario(model_opt, exchange_cap,
                                                                 fixed_setpoints=fixed_setpoints or None)
-        capped_tc = getattr(getattr(capped, "solver", None), "termination_condition", None)
-        if capped_tc != TerminationCondition.optimal:
-            look = _second_look(capped_model)
-            if look["verdict"] == rx.FOUND:
-                capped_model, capped_tc, found_by_relaxation = look["model"], TerminationCondition.optimal, True
+        capped_model, capped_tc, cap_look, cap_found = _solve_with_relaxation_fallback(capped_model, capped)
+        if cap_look is not None:
+            look = cap_look
+        found_by_relaxation = found_by_relaxation or cap_found
         if capped_tc == TerminationCondition.optimal:
             model_opt, uncapped = capped_model, None
         else:
@@ -9415,36 +8954,10 @@ async def optimize_contingency(request: ContingencyOptimizeRequest):
 # Robust OPF — constraint-tightening (back-off) endpoint
 # ---------------------------------------------------------------------------
 
-class RobustFlexibilityRequest(_TimeseriesRequest):
-    robust_method: str = "heuristic"  # "heuristic" | "scenario"
-    sgen_sigma: float = 0.0
-    load_sigma: float = 0.05
-    n_samples: int = 200
-    risk_target: float = 0.05
-    confidence: float | None = None
-    vm_upper_pu: float = 1.05
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
-    slack_max_mw: float | None = None
-    opf_lambda_p: float = 0.01
-    opf_lambda_q: float = 0.001
-    opf_min_power_factor: float = 0.95
-    load_scaling_factor: float = 1.0
-    target_p_any: float | None = None
-    max_iter: int = 3
-    min_improvement: float = 0.005
-    validation_samples: int | None = None
-    alpha: float | None = None
-    beta: float = 1e-3
-    n_scenarios: int | None = None
-    scenario_k_cap: int = 120
-    allowed_violation_fraction: float = 0.0
 
 
-@app.post("/api/flexibility/robust")
-@_off_event_loop
-async def robust_flexibility(request: RobustFlexibilityRequest):
+@_read_endpoint
+def robust_flexibility(request: RobustFlexibilityRequest):
     """Robust OPF with selectable methods.
 
     robust_method="heuristic" (default): existing percentile back-off loop.
@@ -10188,51 +9701,14 @@ async def robust_flexibility(request: RobustFlexibilityRequest):
             "back_off_lower_per_bus": {},
             "tightened_upper_bounds": {},
             "tightened_lower_bounds": {},
-            "p_any_violation_before": round(p_any_before, 4),
-            "p_any_violation_after": round(p_any_after, 4) if p_any_after is not None else None,
-            "p_any_violation_after_operational": round(p_any_after_operational, 4) if p_any_after_operational is not None else None,
-            "p_any_violation_after_fair_ab": round(p_any_after_fair_ab, 4) if p_any_after_fair_ab is not None else None,
-            "p_any_violation_after_validation": round(p_any_after_validation, 4) if p_any_after_validation is not None else None,
-            "p_any_bus_overvoltage_before": round(float(eval_before["p_any_bus_over"]), 4),
-            "p_any_bus_undervoltage_before": round(float(eval_before["p_any_bus_under"]), 4),
-            "p_any_bus_overvoltage_after": round(float(eval_after_validation["p_any_bus_over"]), 4) if eval_after_validation is not None else None,
-            "p_any_bus_undervoltage_after": round(float(eval_after_validation["p_any_bus_under"]), 4) if eval_after_validation is not None else None,
-            "p_any_bus_overvoltage_after_operational": round(float(eval_after_operational["p_any_bus_over"]), 4) if eval_after_operational is not None else None,
-            "p_any_bus_undervoltage_after_operational": round(float(eval_after_operational["p_any_bus_under"]), 4) if eval_after_operational is not None else None,
-            "p_any_bus_overvoltage_after_fair_ab": round(float(eval_after_operational["p_any_bus_over"]), 4) if eval_after_operational is not None else None,
-            "p_any_bus_undervoltage_after_fair_ab": round(float(eval_after_operational["p_any_bus_under"]), 4) if eval_after_operational is not None else None,
-            "bus_violation_probability_before": eval_before["bus_violation_probability"],
-            "bus_overvoltage_probability_before": eval_before["bus_overvoltage_probability"],
-            "bus_undervoltage_probability_before": eval_before["bus_undervoltage_probability"],
-            "line_violation_probability_before": eval_before["line_violation_probability"],
-            "trafo_violation_probability_before": eval_before["trafo_violation_probability"],
-            "bus_violation_probability_after": eval_after_validation["bus_violation_probability"] if eval_after_validation is not None else {},
-            "bus_overvoltage_probability_after": eval_after_validation["bus_overvoltage_probability"] if eval_after_validation is not None else {},
-            "bus_undervoltage_probability_after": eval_after_validation["bus_undervoltage_probability"] if eval_after_validation is not None else {},
-            "line_violation_probability_after": eval_after_validation["line_violation_probability"] if eval_after_validation is not None else {},
-            "trafo_violation_probability_after": eval_after_validation["trafo_violation_probability"] if eval_after_validation is not None else {},
-            "bus_violation_probability_after_operational": eval_after_operational["bus_violation_probability"] if eval_after_operational is not None else {},
-            "bus_overvoltage_probability_after_operational": eval_after_operational["bus_overvoltage_probability"] if eval_after_operational is not None else {},
-            "bus_undervoltage_probability_after_operational": eval_after_operational["bus_undervoltage_probability"] if eval_after_operational is not None else {},
-            "line_violation_probability_after_operational": eval_after_operational["line_violation_probability"] if eval_after_operational is not None else {},
-            "trafo_violation_probability_after_operational": eval_after_operational["trafo_violation_probability"] if eval_after_operational is not None else {},
-            "bus_violation_probability_after_fair_ab": eval_after_operational["bus_violation_probability"] if eval_after_operational is not None else {},
-            "bus_overvoltage_probability_after_fair_ab": eval_after_operational["bus_overvoltage_probability"] if eval_after_operational is not None else {},
-            "bus_undervoltage_probability_after_fair_ab": eval_after_operational["bus_undervoltage_probability"] if eval_after_operational is not None else {},
-            "line_violation_probability_after_fair_ab": eval_after_operational["line_violation_probability"] if eval_after_operational is not None else {},
-            "trafo_violation_probability_after_fair_ab": eval_after_operational["trafo_violation_probability"] if eval_after_operational is not None else {},
-            "bus_violation_probability_after_validation": eval_after_validation["bus_violation_probability"] if eval_after_validation is not None else {},
-            "bus_overvoltage_probability_after_validation": eval_after_validation["bus_overvoltage_probability"] if eval_after_validation is not None else {},
-            "bus_undervoltage_probability_after_validation": eval_after_validation["bus_undervoltage_probability"] if eval_after_validation is not None else {},
-            "line_violation_probability_after_validation": eval_after_validation["line_violation_probability"] if eval_after_validation is not None else {},
-            "trafo_violation_probability_after_validation": eval_after_validation["trafo_violation_probability"] if eval_after_validation is not None else {},
-            "expected_curtailment_mw_before": round(float(eval_before["expected_curtailment_mw"]), 4),
-            "expected_curtailment_mw_after": round(float(eval_after_validation["expected_curtailment_mw"]), 4) if eval_after_validation is not None else None,
-            "expected_curtailment_mw_after_operational": round(float(eval_after_operational["expected_curtailment_mw"]), 4) if eval_after_operational is not None else None,
-            "expected_curtailment_mw_after_fair_ab": round(float(eval_after_operational["expected_curtailment_mw"]), 4) if eval_after_operational is not None else None,
-            "expected_curtailment_mw_after_validation": round(float(eval_after_validation["expected_curtailment_mw"]), 4) if eval_after_validation is not None else None,
-            "deterministic_setpoint_curtailment_mw_post_opf": float(np.maximum(base_sgen_p - p_ceiling_after, 0.0).sum()) if len(base_sgen_p) > 0 else 0.0,
-            "risk_comparison_mode": "fair_ab_paired_common_random_numbers_with_validation_split",
+            **_build_robust_risk_metrics(
+                eval_before,
+                eval_after_operational,
+                eval_after_validation,
+                base_sgen_p,
+                p_ceiling_after,
+                fallback_after_to_operational=False,
+            ),
             "robust_loop_stop_reason": "scenario_single_solve",
             "robust_loop_iterations": [],
             "n_samples": n,
@@ -10385,7 +9861,7 @@ async def robust_flexibility(request: RobustFlexibilityRequest):
         # sub-call failed, or reached a different backend with a different
         # network loaded. A refused OPF ends the loop exactly as before.
         try:
-            opf_result = await optimise_flexibility(flex_req)
+            opf_result = optimise_flexibility(flex_req)
         except HTTPException as e:
             opf_result = {"status": "error", "detail": e.detail}
         except Exception as e:
@@ -10456,125 +9932,16 @@ async def robust_flexibility(request: RobustFlexibilityRequest):
     if first_eval is None:
         raise HTTPException(status_code=500, detail="Robust calibration did not produce any converged samples.")
 
-    # Before is the first calibration evaluation (pre-control baseline).
-    p_any_before = float(first_eval["p_any"])
-    p_any_bus_overvoltage_before = round(float(first_eval["p_any_bus_over"]), 4)
-    p_any_bus_undervoltage_before = round(float(first_eval["p_any_bus_under"]), 4)
-    bus_violation_probability_before = first_eval["bus_violation_probability"]
-    bus_overvoltage_probability_before = first_eval["bus_overvoltage_probability"]
-    bus_undervoltage_probability_before = first_eval["bus_undervoltage_probability"]
-    line_violation_probability_before = first_eval["line_violation_probability"]
-    trafo_violation_probability_before = first_eval["trafo_violation_probability"]
-    expected_curtailment_mw_before = round(float(first_eval["expected_curtailment_mw"]), 4)
     n_converged = int(first_eval["n_converged"])
-
-    # Fair A/B (paired) currently uses calibration sample set.
-    p_any_after_fair_ab = float(eval_after_operational["p_any"]) if eval_after_operational is not None else None
-    p_any_after_operational = p_any_after_fair_ab
-
-    if eval_after_operational is not None:
-        p_any_bus_overvoltage_after_operational = round(float(eval_after_operational["p_any_bus_over"]), 4)
-        p_any_bus_undervoltage_after_operational = round(float(eval_after_operational["p_any_bus_under"]), 4)
-        p_any_bus_overvoltage_after_fair_ab = p_any_bus_overvoltage_after_operational
-        p_any_bus_undervoltage_after_fair_ab = p_any_bus_undervoltage_after_operational
-        bus_violation_probability_after_operational = eval_after_operational["bus_violation_probability"]
-        line_violation_probability_after_operational = eval_after_operational["line_violation_probability"]
-        trafo_violation_probability_after_operational = eval_after_operational["trafo_violation_probability"]
-        bus_overvoltage_probability_after_operational = eval_after_operational["bus_overvoltage_probability"]
-        bus_undervoltage_probability_after_operational = eval_after_operational["bus_undervoltage_probability"]
-        bus_violation_probability_after_fair_ab = bus_violation_probability_after_operational
-        line_violation_probability_after_fair_ab = line_violation_probability_after_operational
-        trafo_violation_probability_after_fair_ab = trafo_violation_probability_after_operational
-        bus_overvoltage_probability_after_fair_ab = bus_overvoltage_probability_after_operational
-        bus_undervoltage_probability_after_fair_ab = bus_undervoltage_probability_after_operational
-        expected_curtailment_mw_after_operational = round(float(eval_after_operational["expected_curtailment_mw"]), 4)
-        expected_curtailment_mw_after_fair_ab = expected_curtailment_mw_after_operational
-    else:
-        p_any_bus_overvoltage_after_operational = None
-        p_any_bus_undervoltage_after_operational = None
-        p_any_bus_overvoltage_after_fair_ab = None
-        p_any_bus_undervoltage_after_fair_ab = None
-        bus_violation_probability_after_operational = {}
-        line_violation_probability_after_operational = {}
-        trafo_violation_probability_after_operational = {}
-        bus_overvoltage_probability_after_operational = {}
-        bus_undervoltage_probability_after_operational = {}
-        bus_violation_probability_after_fair_ab = {}
-        line_violation_probability_after_fair_ab = {}
-        trafo_violation_probability_after_fair_ab = {}
-        bus_overvoltage_probability_after_fair_ab = {}
-        bus_undervoltage_probability_after_fair_ab = {}
-        expected_curtailment_mw_after_operational = None
-        expected_curtailment_mw_after_fair_ab = None
-
-    # Certification (headline after-risk) uses independent validation set.
-    if eval_after_validation is not None:
-        p_any_after_validation = float(eval_after_validation["p_any"])
-        p_any_bus_overvoltage_after_validation = round(float(eval_after_validation["p_any_bus_over"]), 4)
-        p_any_bus_undervoltage_after_validation = round(float(eval_after_validation["p_any_bus_under"]), 4)
-        bus_violation_probability_after_validation = eval_after_validation["bus_violation_probability"]
-        line_violation_probability_after_validation = eval_after_validation["line_violation_probability"]
-        trafo_violation_probability_after_validation = eval_after_validation["trafo_violation_probability"]
-        bus_overvoltage_probability_after_validation = eval_after_validation["bus_overvoltage_probability"]
-        bus_undervoltage_probability_after_validation = eval_after_validation["bus_undervoltage_probability"]
-        expected_curtailment_mw_after_validation = round(float(eval_after_validation["expected_curtailment_mw"]), 4)
-    else:
-        p_any_after_validation = None
-        p_any_bus_overvoltage_after_validation = None
-        p_any_bus_undervoltage_after_validation = None
-        bus_violation_probability_after_validation = {}
-        line_violation_probability_after_validation = {}
-        trafo_violation_probability_after_validation = {}
-        bus_overvoltage_probability_after_validation = {}
-        bus_undervoltage_probability_after_validation = {}
-        expected_curtailment_mw_after_validation = None
-
-    # Headline after values prefer validation (honest certification).
-    p_any_after = p_any_after_validation if p_any_after_validation is not None else p_any_after_fair_ab
-    p_any_bus_overvoltage_after = (
-        p_any_bus_overvoltage_after_validation
-        if p_any_bus_overvoltage_after_validation is not None
-        else p_any_bus_overvoltage_after_fair_ab
+    risk_metrics = _build_robust_risk_metrics(
+        first_eval,
+        eval_after_operational,
+        eval_after_validation,
+        base_sgen_p,
+        p_ceiling_current,
+        fallback_after_to_operational=True,
     )
-    p_any_bus_undervoltage_after = (
-        p_any_bus_undervoltage_after_validation
-        if p_any_bus_undervoltage_after_validation is not None
-        else p_any_bus_undervoltage_after_fair_ab
-    )
-    bus_violation_probability_after = (
-        bus_violation_probability_after_validation
-        if bus_violation_probability_after_validation
-        else bus_violation_probability_after_fair_ab
-    )
-    line_violation_probability_after = (
-        line_violation_probability_after_validation
-        if line_violation_probability_after_validation
-        else line_violation_probability_after_fair_ab
-    )
-    trafo_violation_probability_after = (
-        trafo_violation_probability_after_validation
-        if trafo_violation_probability_after_validation
-        else trafo_violation_probability_after_fair_ab
-    )
-    bus_overvoltage_probability_after = (
-        bus_overvoltage_probability_after_validation
-        if bus_overvoltage_probability_after_validation
-        else bus_overvoltage_probability_after_fair_ab
-    )
-    bus_undervoltage_probability_after = (
-        bus_undervoltage_probability_after_validation
-        if bus_undervoltage_probability_after_validation
-        else bus_undervoltage_probability_after_fair_ab
-    )
-    expected_curtailment_mw_after = (
-        expected_curtailment_mw_after_validation
-        if expected_curtailment_mw_after_validation is not None
-        else expected_curtailment_mw_after_fair_ab
-    )
-
-    deterministic_setpoint_curtailment_mw = (
-        float(np.maximum(base_sgen_p - p_ceiling_current, 0.0).sum()) if len(base_sgen_p) > 0 else 0.0
-    )
+    p_any_after = risk_metrics["p_any_violation_after"]
 
     # Use latest calibration back-offs if available.
     back_off_upper = last_eval["back_off_upper"] if last_eval is not None else {}
@@ -10605,59 +9972,7 @@ async def robust_flexibility(request: RobustFlexibilityRequest):
         "back_off_lower_per_bus": back_off_lower,
         "tightened_upper_bounds": tightened_upper,
         "tightened_lower_bounds": tightened_lower,
-        "p_any_violation_before": round(p_any_before, 4),
-        "p_any_violation_after": round(p_any_after, 4) if p_any_after is not None else None,
-        "p_any_violation_after_operational": (
-            round(p_any_after_operational, 4) if p_any_after_operational is not None else None
-        ),
-        "p_any_violation_after_fair_ab": (
-            round(p_any_after_fair_ab, 4) if p_any_after_fair_ab is not None else None
-        ),
-        "p_any_violation_after_validation": (
-            round(p_any_after_validation, 4) if p_any_after_validation is not None else None
-        ),
-        "p_any_bus_overvoltage_before": p_any_bus_overvoltage_before,
-        "p_any_bus_undervoltage_before": p_any_bus_undervoltage_before,
-        "p_any_bus_overvoltage_after": p_any_bus_overvoltage_after,
-        "p_any_bus_undervoltage_after": p_any_bus_undervoltage_after,
-        "p_any_bus_overvoltage_after_operational": p_any_bus_overvoltage_after_operational,
-        "p_any_bus_undervoltage_after_operational": p_any_bus_undervoltage_after_operational,
-        "p_any_bus_overvoltage_after_fair_ab": p_any_bus_overvoltage_after_fair_ab,
-        "p_any_bus_undervoltage_after_fair_ab": p_any_bus_undervoltage_after_fair_ab,
-        "p_any_bus_overvoltage_after_validation": p_any_bus_overvoltage_after_validation,
-        "p_any_bus_undervoltage_after_validation": p_any_bus_undervoltage_after_validation,
-        "bus_violation_probability_before": bus_violation_probability_before,
-        "bus_overvoltage_probability_before": bus_overvoltage_probability_before,
-        "bus_undervoltage_probability_before": bus_undervoltage_probability_before,
-        "line_violation_probability_before": line_violation_probability_before,
-        "trafo_violation_probability_before": trafo_violation_probability_before,
-        "bus_violation_probability_after": bus_violation_probability_after,
-        "bus_overvoltage_probability_after": bus_overvoltage_probability_after,
-        "bus_undervoltage_probability_after": bus_undervoltage_probability_after,
-        "line_violation_probability_after": line_violation_probability_after,
-        "trafo_violation_probability_after": trafo_violation_probability_after,
-        "bus_violation_probability_after_operational": bus_violation_probability_after_operational,
-        "bus_overvoltage_probability_after_operational": bus_overvoltage_probability_after_operational,
-        "bus_undervoltage_probability_after_operational": bus_undervoltage_probability_after_operational,
-        "line_violation_probability_after_operational": line_violation_probability_after_operational,
-        "trafo_violation_probability_after_operational": trafo_violation_probability_after_operational,
-        "bus_violation_probability_after_fair_ab": bus_violation_probability_after_fair_ab,
-        "bus_overvoltage_probability_after_fair_ab": bus_overvoltage_probability_after_fair_ab,
-        "bus_undervoltage_probability_after_fair_ab": bus_undervoltage_probability_after_fair_ab,
-        "line_violation_probability_after_fair_ab": line_violation_probability_after_fair_ab,
-        "trafo_violation_probability_after_fair_ab": trafo_violation_probability_after_fair_ab,
-        "bus_violation_probability_after_validation": bus_violation_probability_after_validation,
-        "bus_overvoltage_probability_after_validation": bus_overvoltage_probability_after_validation,
-        "bus_undervoltage_probability_after_validation": bus_undervoltage_probability_after_validation,
-        "line_violation_probability_after_validation": line_violation_probability_after_validation,
-        "trafo_violation_probability_after_validation": trafo_violation_probability_after_validation,
-        "expected_curtailment_mw_before": expected_curtailment_mw_before,
-        "expected_curtailment_mw_after": expected_curtailment_mw_after,
-        "expected_curtailment_mw_after_operational": expected_curtailment_mw_after_operational,
-        "expected_curtailment_mw_after_fair_ab": expected_curtailment_mw_after_fair_ab,
-        "expected_curtailment_mw_after_validation": expected_curtailment_mw_after_validation,
-        "deterministic_setpoint_curtailment_mw_post_opf": deterministic_setpoint_curtailment_mw,
-        "risk_comparison_mode": "fair_ab_paired_common_random_numbers_with_validation_split",
+        **risk_metrics,
         "robust_loop_stop_reason": stop_reason,
         "robust_loop_iterations": iteration_history,
         "n_samples": n,
@@ -10738,9 +10053,8 @@ def _largest_back_offs(upper: dict, lower: dict, tightened_upper: dict, tightene
                                     "margin." if shown[0]["back_off_pu"] < 0.01 else ""))}
 
 
-@app.post("/api/flexibility/envelope")
-@_off_event_loop
-async def compute_flexibility_envelope(request: FlexibilityEnvelopeRequest):
+@_read_endpoint
+def compute_flexibility_envelope(request: FlexibilityEnvelopeRequest):
     """PQ feasibility map for a single generator at the current operating point.
 
     Holds all other generators at their current SCADA setpoints, sweeps the
@@ -11094,6 +10408,81 @@ def _build_hosting_binding(
 _HOSTING_MAX_ITER = 40
 
 
+def _create_hosting_probe_net(net_base, bus_idx: int, mode: str, power_factor: float, p_max_search_mw: float):
+    """Create a deep-copied probe network with a test sgen at `bus_idx`, compute
+    its Q capability cap, and pre-solve once for warm-started bisection."""
+    net_probe = copy.deepcopy(net_base)
+    test_idx = int(net_probe.sgen.index.max() + 1) if len(net_probe.sgen.index) else 0
+    pp.create_sgen(
+        net_probe,
+        bus=int(bus_idx),
+        p_mw=0.0,
+        q_mvar=0.0,
+        name=f"HC_TEST_{mode}_{bus_idx}",
+        in_service=True,
+    )
+    pf_eff = 0.9 if mode == "reactive_proxy" else float(power_factor)
+    q_cap_mvar = max(0.1, float(p_max_search_mw) * math.tan(math.acos(pf_eff)))
+    try:
+        pp.runpp(net_probe, algorithm="nr", numba=False)
+    except Exception:  # noqa: BLE001
+        pass
+    return net_probe, test_idx, q_cap_mvar
+
+
+def _run_hosting_bisection(p_max_search_mw: float, tolerance_mw: float, evaluate_fn):
+    """Shared bisection loop for both deterministic and probabilistic hosting capacity."""
+    low = 0.0
+    high = float(p_max_search_mw)
+    best_p = 0.0
+    best_eval = None
+    first_infeasible_p = None
+    first_infeasible_eval = None
+    last_eval = None
+    converged = False
+
+    for _ in range(_HOSTING_MAX_ITER):
+        mid = 0.5 * (low + high)
+        res = evaluate_fn(mid)
+        last_eval = res
+        if res.get("feasible"):
+            best_p = mid
+            best_eval = res
+            low = mid
+        else:
+            if first_infeasible_p is None or mid < first_infeasible_p:
+                first_infeasible_p = mid
+                first_infeasible_eval = res
+            high = mid
+        if (high - low) <= tolerance_mw:
+            converged = True
+            break
+
+    hit_search_cap = first_infeasible_eval is None and best_p >= (float(p_max_search_mw) - float(tolerance_mw))
+    return {
+        "best_p": best_p,
+        "best_eval": best_eval,
+        "first_infeasible_p": first_infeasible_p,
+        "first_infeasible_eval": first_infeasible_eval,
+        "last_eval": last_eval,
+        "converged": converged,
+        "hit_search_cap": hit_search_cap,
+    }
+
+
+def _apply_hosting_withdrawal(payload: dict, converged: bool) -> dict:
+    """Withdraw `hosting_capacity_mw` when bisection failed to converge."""
+    if not converged:
+        withdrawal.mark_unusable(
+            payload,
+            "The hosting-capacity bisection did not converge; the value is the "
+            "last iterate, not a determined capacity.",
+        )
+        payload["hosting_capacity_mw_unconverged"] = payload.pop("hosting_capacity_mw")
+        payload["hosting_capacity_mw"] = None
+    return payload
+
+
 def _solve_hosting_capacity_mode(
     net_base,
     bus_idx: int,
@@ -11109,77 +10498,34 @@ def _solve_hosting_capacity_mode(
     max_trafo_loading_pct: float,
 ) -> dict:
     """Deterministic single-mode hosting capacity via bisection."""
-    net_probe = copy.deepcopy(net_base)
-    test_idx = int(net_probe.sgen.index.max() + 1) if len(net_probe.sgen.index) else 0
-    pp.create_sgen(
-        net_probe,
-        bus=int(bus_idx),
-        p_mw=0.0,
-        q_mvar=0.0,
-        name=f"HC_TEST_{mode}_{bus_idx}",
-        in_service=True,
+    net_probe, test_idx, q_cap_mvar = _create_hosting_probe_net(
+        net_base, bus_idx, mode, power_factor, p_max_search_mw
     )
 
-    if mode == "reactive_proxy":
-        q_cap_mvar = max(0.1, float(p_max_search_mw) * math.tan(math.acos(0.9)))
-    else:
-        q_cap_mvar = max(0.1, float(p_max_search_mw) * math.tan(math.acos(float(power_factor))))
-
-    low = 0.0
-    high = float(p_max_search_mw)
-    best_p = 0.0
-    best_diag = None
-    first_infeasible_p = None
-    first_infeasible_diag = None
-    last_diag = None
-    converged = False
-    max_iter = _HOSTING_MAX_ITER
-
-    # Pre-solve net_probe once so bisection reuses it in-place with warm-start + PQ recycling.
-    try:
-        pp.runpp(net_probe, algorithm="nr", numba=False)
-    except Exception:  # noqa: BLE001
-        pass
-
-    for _ in range(max_iter):
-        mid = 0.5 * (low + high)
+    def _eval_det(mid: float) -> dict:
         q_mid = _hosting_q_target(mode, mid, base_q_mvar, power_factor, pf_sign, q_cap_mvar)
-        diag = _run_envelope_point(
-            mid,
-            q_mid,
-            net_probe,
-            test_idx,
-            vm_upper_pu,
-            vm_lower_pu,
-            max_line_loading_pct,
-            max_trafo_loading_pct,
+        return _run_envelope_point(
+            mid, q_mid, net_probe, test_idx,
+            vm_upper_pu, vm_lower_pu, max_line_loading_pct, max_trafo_loading_pct,
             in_place=True,
         )
-        last_diag = diag
-        if diag.get("feasible"):
-            best_p = mid
-            best_diag = diag
-            low = mid
-        else:
-            # Track the nearest infeasible point from above the feasible frontier.
-            if first_infeasible_p is None or mid < first_infeasible_p:
-                first_infeasible_p = mid
-                first_infeasible_diag = diag
-            high = mid
-        if (high - low) <= tolerance_mw:
-            converged = True
-            break
+
+    bi = _run_hosting_bisection(p_max_search_mw, tolerance_mw, _eval_det)
+    best_p = bi["best_p"]
+    best_diag = bi["best_eval"]
+    first_infeasible_p = bi["first_infeasible_p"]
+    first_infeasible_diag = bi["first_infeasible_eval"]
+    converged = bi["converged"]
 
     had_feasible = best_diag is not None
     if best_diag is None:
-        best_diag = last_diag or {
+        best_diag = bi["last_eval"] or {
             "binding_constraint": "no_convergence",
             "max_vm_pu": None,
             "min_vm_pu": None,
             "max_loading_pct": None,
         }
 
-    hit_search_cap = first_infeasible_diag is None and best_p >= (float(p_max_search_mw) - float(tolerance_mw))
     if (not had_feasible) and first_infeasible_diag is not None:
         binding_diag = first_infeasible_diag
         binding_source = "first_infeasible"
@@ -11188,7 +10534,7 @@ def _solve_hosting_capacity_mode(
         binding_diag = first_infeasible_diag
         binding_source = "first_infeasible"
         termination_reason = "limit_found" if converged else "max_iter"
-    elif hit_search_cap:
+    elif bi["hit_search_cap"]:
         binding_diag = {
             "binding_constraint": "search_cap",
             "p_mw": float(best_p),
@@ -11219,19 +10565,7 @@ def _solve_hosting_capacity_mode(
             if first_infeasible_p is not None else None
         ),
     }
-    # A bisection that did not converge still carries a `hosting_capacity_mw`,
-    # and nothing in the number itself says it is the last iterate rather than
-    # an answer. Withdrawing it leaves `p_first_infeasible_mw` and the
-    # termination reason, so the turn still has true figures to report.
-    if not converged:
-        withdrawal.mark_unusable(
-            payload,
-            "The hosting-capacity bisection did not converge; the value is the "
-            "last iterate, not a determined capacity.",
-        )
-        payload["hosting_capacity_mw_unconverged"] = payload.pop("hosting_capacity_mw")
-        payload["hosting_capacity_mw"] = None
-    return payload
+    return _apply_hosting_withdrawal(payload, converged)
 
 
 def _uses_measured_dataset(grid_profile: dict) -> bool:
@@ -11394,40 +10728,13 @@ def _solve_hosting_capacity_mode_probabilistic(
     load_sigma: float,
 ) -> dict:
     """Probabilistic single-mode hosting capacity via bisection on violation risk."""
-    net_probe = copy.deepcopy(net_base)
-    test_idx = int(net_probe.sgen.index.max() + 1) if len(net_probe.sgen.index) else 0
-    pp.create_sgen(
-        net_probe,
-        bus=int(bus_idx),
-        p_mw=0.0,
-        q_mvar=0.0,
-        name=f"HC_TEST_{q_mode}_{bus_idx}",
-        in_service=True,
+    net_probe, test_idx, q_cap_mvar = _create_hosting_probe_net(
+        net_base, bus_idx, q_mode, power_factor, p_max_search_mw
     )
 
-    if q_mode == "reactive_proxy":
-        q_cap_mvar = max(0.1, float(p_max_search_mw) * math.tan(math.acos(0.9)))
-    else:
-        q_cap_mvar = max(0.1, float(p_max_search_mw) * math.tan(math.acos(float(power_factor))))
-
-    low = 0.0
-    high = float(p_max_search_mw)
-    best_p = 0.0
-    best_eval = None
-    first_infeasible_p = None
-    first_infeasible_eval = None
-    last_eval = None
-    converged = False
-    max_iter = _HOSTING_MAX_ITER
-
-    # Hoist LHS draw, base PF solve, worker-local net copies, and thread pool OUTSIDE the bisection loop:
-    # eliminates up to 2 * n_samples * max_iter deepcopies per bus!
+    # Hoist LHS draw, worker-local net copies, and thread pool OUTSIDE the bisection loop.
     availability, load_mults = _draw_hosting_uncertainty_samples(n_samples, added_gen_sigma, load_sigma)
     n_s = len(availability)
-    try:
-        pp.runpp(net_probe, algorithm="nr", numba=False)
-    except Exception:  # noqa: BLE001
-        pass
     load_p0 = net_probe.load["p_mw"].to_numpy(dtype=np.float64, copy=True) if len(net_probe.load) else None
     load_q0 = net_probe.load["q_mvar"].to_numpy(dtype=np.float64, copy=True) if len(net_probe.load) else None
     has_load = load_p0 is not None and len(load_p0) > 0
@@ -11436,10 +10743,8 @@ def _solve_hosting_capacity_mode_probabilistic(
     worker_chunks = [list(range(w, n_s, n_workers)) for w in range(n_workers)]
 
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        for _ in range(max_iter):
-            mid = 0.5 * (low + high)
-
-            def _eval_hc_chunk(worker_idx: int, p_cand: float = mid) -> list[dict]:
+        def _eval_prob(mid: float) -> dict:
+            def _eval_hc_chunk(worker_idx: int) -> list[dict]:
                 net_w = worker_nets[worker_idx]
                 out_w: list[dict] = []
                 for i in worker_chunks[worker_idx]:
@@ -11447,17 +10752,11 @@ def _solve_hosting_capacity_mode_probabilistic(
                         lm = float(load_mults[i])
                         net_w.load["p_mw"] = load_p0 * lm
                         net_w.load["q_mvar"] = load_q0 * lm
-                    realized_p = max(0.0, float(availability[i]) * p_cand)
+                    realized_p = max(0.0, float(availability[i]) * mid)
                     q_mvar = _hosting_q_target(q_mode, realized_p, base_q_mvar, power_factor, pf_sign, q_cap_mvar)
                     diag_i = _run_envelope_point(
-                        realized_p,
-                        q_mvar,
-                        net_w,
-                        test_idx,
-                        vm_upper_pu,
-                        vm_lower_pu,
-                        max_line_loading_pct,
-                        max_trafo_loading_pct,
+                        realized_p, q_mvar, net_w, test_idx,
+                        vm_upper_pu, vm_lower_pu, max_line_loading_pct, max_trafo_loading_pct,
                         in_place=True,
                     )
                     if not diag_i.get("converged", False):
@@ -11470,7 +10769,7 @@ def _solve_hosting_capacity_mode_probabilistic(
                 diags.extend(chunk_out)
 
             if not diags:
-                eval_res = {
+                return {
                     "p_mw": float(mid),
                     "n_samples": int(n_s),
                     "n_converged": 0,
@@ -11486,43 +10785,35 @@ def _solve_hosting_capacity_mode_probabilistic(
                     },
                     "feasible": False,
                 }
-            else:
-                violation_count = sum(1 for diag in diags if not diag.get("feasible", False))
-                p_any_violation = violation_count / len(diags)
-                eval_res = {
-                    "p_mw": float(mid),
-                    "n_samples": int(n_s),
-                    "n_converged": int(len(diags)),
-                    "p_any_violation": round(p_any_violation, 4),
-                    "binding_constraint": _aggregate_hosting_probabilistic_binding(
-                        diags,
-                        risk_threshold,
-                        n_s,
-                        vm_upper_pu,
-                        vm_lower_pu,
-                        max(float(max_line_loading_pct), float(max_trafo_loading_pct)),
-                    ),
-                    "feasible": p_any_violation <= float(risk_threshold),
-                }
+            violation_count = sum(1 for diag in diags if not diag.get("feasible", False))
+            p_any_violation = violation_count / len(diags)
+            return {
+                "p_mw": float(mid),
+                "n_samples": int(n_s),
+                "n_converged": int(len(diags)),
+                "p_any_violation": round(p_any_violation, 4),
+                "binding_constraint": _aggregate_hosting_probabilistic_binding(
+                    diags,
+                    risk_threshold,
+                    n_s,
+                    vm_upper_pu,
+                    vm_lower_pu,
+                    max(float(max_line_loading_pct), float(max_trafo_loading_pct)),
+                ),
+                "feasible": p_any_violation <= float(risk_threshold),
+            }
 
-            last_eval = eval_res
-            if eval_res["feasible"]:
-                best_p = mid
-                best_eval = eval_res
-                low = mid
-            else:
-                if first_infeasible_p is None or mid < first_infeasible_p:
-                    first_infeasible_p = mid
-                    first_infeasible_eval = eval_res
-                high = mid
+        bi = _run_hosting_bisection(p_max_search_mw, tolerance_mw, _eval_prob)
 
-            if (high - low) <= tolerance_mw:
-                converged = True
-                break
+    best_p = bi["best_p"]
+    best_eval = bi["best_eval"]
+    first_infeasible_p = bi["first_infeasible_p"]
+    first_infeasible_eval = bi["first_infeasible_eval"]
+    converged = bi["converged"]
 
     had_feasible = best_eval is not None
     if best_eval is None:
-        best_eval = last_eval or {
+        best_eval = bi["last_eval"] or {
             "p_mw": 0.0,
             "n_samples": max(10, min(int(n_samples), 1000)),
             "n_converged": 0,
@@ -11539,7 +10830,6 @@ def _solve_hosting_capacity_mode_probabilistic(
             "feasible": False,
         }
 
-    hit_search_cap = first_infeasible_eval is None and best_p >= (float(p_max_search_mw) - float(tolerance_mw))
     if (not had_feasible) and first_infeasible_eval is not None:
         binding = first_infeasible_eval["binding_constraint"]
         binding_source = "first_infeasible"
@@ -11548,7 +10838,7 @@ def _solve_hosting_capacity_mode_probabilistic(
         binding = first_infeasible_eval["binding_constraint"]
         binding_source = "first_infeasible"
         termination_reason = "risk_limit_found" if converged else "max_iter"
-    elif hit_search_cap:
+    elif bi["hit_search_cap"]:
         binding = {
             "type": "search_cap",
             "element": "search_upper_bound",
@@ -11582,22 +10872,11 @@ def _solve_hosting_capacity_mode_probabilistic(
             if first_infeasible_p is not None else None
         ),
     }
-    # Withdrawn as the deterministic search withdraws its own: a bisection
-    # that did not converge carries its last iterate, not a capacity.
-    if not converged:
-        withdrawal.mark_unusable(
-            payload,
-            "The hosting-capacity bisection did not converge; the value is the "
-            "last iterate, not a determined capacity.",
-        )
-        payload["hosting_capacity_mw_unconverged"] = payload.pop("hosting_capacity_mw")
-        payload["hosting_capacity_mw"] = None
-    return payload
+    return _apply_hosting_withdrawal(payload, converged)
 
 
-@app.post("/api/flexibility/hosting_capacity")
-@_off_event_loop
-async def compute_hosting_capacity(request: HostingCapacityRequest):
+@_read_endpoint
+def compute_hosting_capacity(request: HostingCapacityRequest):
     """Hosting-capacity scan for one bus.
 
     Supports deterministic mode and a first probabilistic slice with bounded
@@ -11989,16 +11268,17 @@ def _remember_options(request, ts: str, kept: list, outage: dict | None, held: d
     """Keep a set of options in memory so a later study can apply one of them
     (the N-1 screen): its moment, network, load level, outage, conditions and
     each option's dispatch. Returns the set's id ("S3")."""
-    sets = app_data.setdefault("option_sets", {})
-    app_data["option_set_counter"] = app_data.get("option_set_counter", 0) + 1
-    set_id = f"S{app_data['option_set_counter']}"
-    sets[set_id] = {"id": set_id, "timestamp": ts, "network": request.network or "base",
-                    "data_source": request.data_source, "load_scaling_factor": request.load_scaling_factor,
-                    "outage": outage, "held_units": held or {}, "conditions": _conditions_key(),
-                    "options": {o.id: o for o, _ in kept}}
-    for old in list(sets)[:-_MAX_OPTION_SETS]:
-        sets.pop(old)
-    _save_option_sets()
+    with _CACHE_LOCK:
+        sets = app_data.setdefault("option_sets", {})
+        app_data["option_set_counter"] = app_data.get("option_set_counter", 0) + 1
+        set_id = f"S{app_data['option_set_counter']}"
+        sets[set_id] = {"id": set_id, "timestamp": ts, "network": request.network or "base",
+                        "data_source": request.data_source, "load_scaling_factor": request.load_scaling_factor,
+                        "outage": outage, "held_units": held or {}, "conditions": _conditions_key(),
+                        "options": {o.id: o for o, _ in kept}}
+        for old in list(sets)[:-_MAX_OPTION_SETS]:
+            sets.pop(old)
+        _save_option_sets()
     return set_id
 
 
@@ -12513,7 +11793,9 @@ def _flexibility_options(request, ts: str, model, net, net_base, slack_cap: floa
     if held and not kept_too:
         common["held_note"] = ("Their active power is held; keeping their voltage set-points as well has no "
                                "feasible dispatch, so those may change.")
-    sink = _FLEX_MODEL_SINK.get()
+    active_ctx = _current_study()
+    sink = (active_ctx.model_sink if active_ctx is not None and active_ctx.model_sink is not None
+            else _FLEX_MODEL_SINK.get())
     if sink is not None:
         sink.update(model=model, net=net, pext0=pext0, qext0=qext0, last_resort=bool(last_resort))
     first = fo.capture(model, "least_disturbance")
@@ -12800,9 +12082,8 @@ def _held_at_schedule(net, request) -> tuple[dict, dict]:
     return fixed, held
 
 
-@app.post("/api/flexibility/optimize")
-@_off_event_loop
-async def optimise_flexibility(request: FlexibilityRequest):
+@_read_endpoint
+def optimise_flexibility(request: FlexibilityRequest):
     """Find a dispatch of the local units that clears the violations.
 
     Uses the **intact-grid** admittance database (``db_full``) — this
@@ -12933,14 +12214,7 @@ async def optimise_flexibility(request: FlexibilityRequest):
     if results_opt is None:
         raise HTTPException(status_code=500, detail=_SOLVER_RAISED)
 
-    tc = getattr(results_opt.solver, "termination_condition", None)
-    # No dispatch from the power flow: the convex relaxation either proves that
-    # none exists, or gives IPOPT a second start (relaxation.second_look).
-    look, found_by_relaxation = None, False
-    if tc != TerminationCondition.optimal:
-        look = _second_look(model_opt)
-        if look["verdict"] == rx.FOUND:
-            model_opt, tc, found_by_relaxation = look["model"], TerminationCondition.optimal, True
+    model_opt, tc, look, found_by_relaxation = _solve_with_relaxation_fallback(model_opt, results_opt)
     if tc != TerminationCondition.optimal:
         _phys_cap = _physical_exchange_cap()
         _reported_cap = float(_phys_cap if request.slack_max_mw is None else min(request.slack_max_mw, _phys_cap))
@@ -12975,13 +12249,8 @@ async def optimise_flexibility(request: FlexibilityRequest):
     uncapped = _exchange_of(model_opt)
     try:
         cscen_results, cscen_model = solve_constrained_slack_scenario(model_opt, slack_cap, slack_q_max_mvar=request.slack_q_max_mvar, fixed_setpoints=fixed_setpoints or None)
-        cscen_tc = (getattr(cscen_results.solver, "termination_condition", None)
-                    if cscen_results is not None else None)
-        cap_look = None
-        if cscen_tc != TerminationCondition.optimal:
-            cap_look = _second_look(cscen_model)
-            if cap_look["verdict"] == rx.FOUND:
-                cscen_model, cscen_tc, found_by_relaxation = cap_look["model"], TerminationCondition.optimal, True
+        cscen_model, cscen_tc, cap_look, cap_found = _solve_with_relaxation_fallback(cscen_model, cscen_results)
+        found_by_relaxation = found_by_relaxation or cap_found
         if cscen_tc == TerminationCondition.optimal:
             df_reg_flex_rsa = fe.prepare_regulation_df_rsa(cscen_model, net, net_base, current_ts)
             voltage_data = fe.extract_post_opf_voltages(cscen_model, net)
@@ -13088,12 +12357,6 @@ async def optimise_flexibility(request: FlexibilityRequest):
     return echoed(response)
 
 
-class HoldOptionRequest(GridRequest):
-    """Request body for ``POST /api/flexibility/hold``: a corrective option
-    (`option`, required) held from its moment over the next `hours` hours;
-    `n1` adds the N-1 screen of the held dispatch at each moment studied."""
-    hours: float = Field(default=6, gt=0, le=48)
-    n1: bool = False
 
 
 _HOLD_MAX_TICKS = 49             # moments studied at most (sampled evenly beyond)
@@ -13141,9 +12404,8 @@ def _rsa_brief(result: dict) -> dict:
             "worst": [words(v) for v in rows[:3]]}
 
 
-@app.post("/api/flexibility/hold")
-@_off_event_loop
-async def hold_option(request: HoldOptionRequest):
+@_read_endpoint
+def hold_option(request: HoldOptionRequest):
     """Hold a corrective option from its moment over the next hours: at each
     tick, the assessment with its instructions kept (every other unit follows
     its schedule; load reductions stay) beside the schedule untouched — how
@@ -13197,25 +12459,6 @@ async def hold_option(request: HoldOptionRequest):
             "data_source": _dataset_label(req), "thresholds_used": _thresholds_used(req)}
 
 
-class _WindowRequest(_TimeseriesRequest):
-    """A window of moments: from `start` (default the clock, or the first
-    forecast tick) to `end`, or `hours` after it; `moments` of them at most,
-    evenly spaced."""
-    start: str | None = None
-    end: str | None = None
-    hours: float = Field(default=6, gt=0, le=48)
-    moments: int = Field(default=6, ge=2, le=12)
-    load_scaling_factor: float = 1.0
-    vm_upper_pu: float = 1.05            # the network's own limits unless sent (_NetworkLimitsMixin)
-    vm_lower_pu: float = 0.95
-    max_line_loading_pct: float = 90.0
-    max_trafo_loading_pct: float = 90.0
-    opf_vm_lower: float | None = None
-    opf_vm_upper: float | None = None
-    hold_units: list[str] = []
-    branch_limits: dict[str, float] = {}
-    # A caller-chosen id to follow a long study's progress (GET /api/progress/{id}).
-    progress_id: str | None = Field(default=None, max_length=64)
 
 
 def _window(request: _WindowRequest) -> list[str]:
@@ -13252,14 +12495,8 @@ def _weights(ticks: list[str]) -> list[float]:
             for k in range(len(ticks))]
 
 
-class KPIOverTimeRequest(_KPIStudy, _WindowRequest):
-    """Request body for ``POST /api/kpi/over_time``: the indicators at each
-    moment of a window."""
 
 
-class SecurityOverTimeRequest(_WindowRequest):
-    """Request body for ``POST /api/flexibility/security_over_time``."""
-    n1: Literal["preventive", "corrective", "both"] = "preventive"
 
 
 # ---------------------------------------------------------------------------
@@ -13283,8 +12520,7 @@ def _report_progress(job: str | None, **fields) -> None:
         _PROGRESS.setdefault(job, {"started": now}).update(fields, updated=now)
 
 
-@app.get("/api/progress/{job}")
-async def study_progress(job: str):
+def study_progress(job: str):
     """How far a long study has got: {"done", "total", "last", "elapsed_s"}."""
     with _PROGRESS_LOCK:
         entry = dict(_PROGRESS.get(job) or {})
@@ -13323,9 +12559,10 @@ def _worker_start() -> None:
 
 
 def _run_coroutine(coro):
-    """A coroutine that never suspends — the study endpoints compute, they do
-    not wait — run to its result without an event loop (a forked worker has
-    none of its own)."""
+    """Run a study helper whether it is synchronous (Phase 3 default) or a
+    non-suspending coroutine (kept for backward compatibility with tests)."""
+    if not inspect.iscoroutine(coro):
+        return coro
     try:
         coro.send(None)
     except StopIteration as done:
@@ -13468,9 +12705,8 @@ def _run_moments(request, ticks: list[str], job: str | None, moment=None) -> tup
     return [rows[ts] for ts in ticks], workers
 
 
-@app.post("/api/flexibility/security_over_time")
-@_off_event_loop
-async def security_over_time(request: SecurityOverTimeRequest):
+@_read_endpoint
+def security_over_time(request: SecurityOverTimeRequest):
     """The cost of N-1 security over a window: at each moment the same study
     a single question gets (the cheapest corrective action, and the N-1
     secure option — preventive and/or corrective — with every option's N-1
@@ -13535,22 +12771,13 @@ async def security_over_time(request: SecurityOverTimeRequest):
             "data_source": _dataset_label(request)}
 
 
-class PlanRequest(_WindowRequest):
-    """Request body for ``POST /api/flexibility/plan``."""
-    objective: Literal["least_disturbance", "cheapest"] = "least_disturbance"
-    # How strongly the plan keeps an instruction from one moment to the next
-    # (0: each moment on its own; 1: the default).
-    steadiness: float = Field(default=1.0, ge=0, le=10)
-    # Ramp limit between consecutive moments, % of a unit's capacity per hour (None: none).
-    ramp_pct_per_h: float | None = Field(default=None, gt=0, le=1000)
 
 
 _PLAN_CHANGE_MW = fo.MOVE_MW      # an instruction changes when it moves at all (as options count units moved)
 
 
-@app.post("/api/flexibility/plan")
-@_off_event_loop
-async def plan_over_time(request: PlanRequest):
+@_read_endpoint
+def plan_over_time(request: PlanRequest):
     """A corrective plan across a window (an evening peak): one OPF over every
     moment, each meeting every limit, linked so that an instruction is kept
     from one moment to the next unless changing it is worth it (`steadiness`),
@@ -13944,9 +13171,8 @@ def _kpi_moment_unguarded(request, ts: str, before_sets: set) -> tuple[dict, dic
     return row, created
 
 
-@app.post("/api/kpi/evaluate")
-@_off_event_loop
-async def evaluate_kpis(request: KPIRequest):
+@_read_endpoint
+def evaluate_kpis(request: KPIRequest):
     """The key performance indicators at one moment (`kpis.py`): the schedule
     against a corrective action — the cheapest at that moment, or `option`
     (held from its own moment when applied later) — each checked by AC power
@@ -13967,9 +13193,8 @@ async def evaluate_kpis(request: KPIRequest):
             "computed_in_s": round(time.time() - started, 1), "data_source": _dataset_label(request)}
 
 
-@app.post("/api/kpi/over_time")
-@_off_event_loop
-async def kpis_over_time(request: KPIOverTimeRequest):
+@_read_endpoint
+def kpis_over_time(request: KPIOverTimeRequest):
     """The indicators at each moment of a window, as `/api/kpi/evaluate` gives
     them, and over the window: each indicator's range and worst moment, the
     cost of the actions and the MWh moved and required (each moment weighted by
@@ -14105,9 +13330,8 @@ def _eddk_preflight(token: str, probe_ids: list[int], start: str, end: str) -> d
     return {"status": "error", "message": msg, "http_status": r.status_code}
 
 
-@app.post("/api/eddk/fetch")
-@_off_event_loop
-async def fetch_eddk_data(request: FetchDataRequest):
+@_write_endpoint
+def fetch_eddk_data(request: FetchDataRequest):
     """Pull transformer time-series from the EDDK data space.
 
     Pipeline
@@ -14190,9 +13414,8 @@ async def fetch_eddk_data(request: FetchDataRequest):
     }
 
 
-@app.post("/api/eddk/push")
-@_off_event_loop
-async def push_eddk_data():
+@_read_endpoint
+def push_eddk_data():
     """Placeholder for publishing simulation results back to EDDK.
 
     The real MQTT / REST upload is not wired up. It used to answer "successfully
@@ -14202,40 +13425,12 @@ async def push_eddk_data():
             "message": "Publishing to the EDDK Data Space is not implemented yet; nothing was sent."}
 
 
-class _NoOption(BaseModel):
-    """For a study that does not apply a corrective option: refused, not ignored."""
-
-    @field_validator("option", check_fields=False)
-    @classmethod
-    def _no_option(cls, value):
-        if value:
-            raise ValueError("option is not applied by this study; run it on the schedule, or use the N-1 "
-                             "screen, the assessment or a single outage with the option.")
-        return value
 
 
-class AttributionRequest(_NoOption, GridRequest):
-    """Request body for ``POST /api/rsa/attribution``.
-
-    Attributes
-    top_n_sources : int
-        Cap on how many injections are perturbed, largest first. Each source
-        costs two power flows, so this bounds runtime on large networks.
-    top_n_drivers : int
-        How many ranked drivers to return per violated element.
-    delta_mw / delta_mvar : float
-        Finite-difference step sizes. Small enough that the linearisation
-        holds, large enough to stay clear of the power flow's tolerance.
-    """
-    top_n_sources: int = 20
-    top_n_drivers: int = 5
-    delta_mw: float = 0.1
-    delta_mvar: float = 0.1
 
 
-@app.post("/api/rsa/attribution")
-@_off_event_loop
-async def violation_attribution(request: AttributionRequest):
+@_read_endpoint
+def violation_attribution(request: AttributionRequest):
     """Rank the injections driving each violated element at one operating point.
 
     The security engines report *which* elements violate. This reports *what is
@@ -14298,7 +13493,6 @@ _REFERENCE_SEARCH_TICKS = 672
 _COMFORT_PU, _COMFORT_PCT = 0.01, 10.0
 # A reference this close to the limit explains only the last push over it.
 _NEAR_LIMIT_PU, _NEAR_LIMIT_PCT = 0.005, 5.0
-_REFERENCE_MODES = ("within_limits", "comfortable", "previous_day")
 _GRID = {"all", "grid", "the grid", "network", "system", "everything"}
 _INVESTIGATION_METHOD = (
     "Every combination of the factors, each at its value now or in the reference state, was solved by "
@@ -14306,115 +13500,6 @@ _INVESTIGATION_METHOD = (
     "the changes could have happened — so the shares add up to the change, interactions included.")
 
 
-class InvestigateRequest(_NoOption, GridRequest):
-    """Request body for ``POST /api/investigate``.
-
-    element : str | None
-        The bus, line or transformer, named as other results name it, or "all"
-        for the whole grid (the number of elements outside their limits).
-        Omitted: the only element outside its limits at that moment (several:
-        the result lists them and the caller asks which); over a window, the grid.
-    element_type : str | None
-        "bus", "line" or "trafo", when the name alone is ambiguous.
-    reference_timestamp / reference_data_source / reference_network : str | None
-        The state compared with: another moment, the other dataset at the same
-        moment, another network (the base, a proposal) at the same moment, or a
-        mix. All omitted: chosen by `reference_mode`.
-    reference_mode : str | None
-        "within_limits" (default): the nearest earlier moment within limits.
-        "comfortable": the nearest earlier moment well inside them (0.01 p.u.,
-        10 points of loading), to see why it got close at all. "previous_day":
-        the same moment a day earlier.
-    outage : str | None
-        A line or transformer out of service in both states: why this outage is
-        critical now (and was not then).
-    reference_outage : str | None
-        Another outage in the reference state ("none": the intact network):
-        why this outage is worse than that one.
-    start_timestamp / end_timestamp : str | None
-        Investigate a window instead of a moment (prefixes, inclusive).
-    reference_start_timestamp / reference_end_timestamp : str | None
-        The window compared with; omitted, the window of the same length just before.
-    levers : bool
-        Add what to move now to clear the violation (the sensitivity attribution).
-    hypotheses : list[dict] | None
-        The caller's own factors, each {"name", "elements"} (at most five): a
-        bus name covers the demand at it, a unit its output and set-point, a
-        branch (name or tag, "L38") its state, "external grid" its voltage,
-        "demand" / "units" all of them. Everything else that changed is one more
-        factor, "other changes". The shares and verdicts are measured the same way.
-    classical : list[str] | None
-        Classical views beside the exact shares, when the caller wants them:
-        "linear" (each factor estimated from sensitivities; LODF for a branch
-        out), "tracing" (who feeds and who draws an investigated branch's flow).
-    """
-    element: str | None = None
-    element_type: str | None = None
-    reference_timestamp: str | None = None
-    reference_data_source: str | None = None
-    reference_network: str | None = None
-    reference_mode: str | None = None
-    classical: list[str] | None = None
-    # Repeat the decomposition against the other references and say whether
-    # the main cause holds. None: when the reference was chosen automatically.
-    check_references: bool | None = None
-    # Every episode of the window (by default the whole dataset) outside the
-    # limits, each investigated, and their main causes gathered.
-    recurring: bool = False
-    outage: str | None = None
-    reference_outage: str | None = None
-    start_timestamp: str | None = None
-    end_timestamp: str | None = None
-    reference_start_timestamp: str | None = None
-    reference_end_timestamp: str | None = None
-    levers: bool = True
-    hypotheses: list[dict] | None = None
-
-    @field_validator("hypotheses")
-    @classmethod
-    def _valid_hypotheses(cls, value):
-        given = [h for h in value or [] if isinstance(h, dict) and (h.get("elements") or h.get("name"))]
-        if not given:
-            return None                                   # [] or blanks: the standard grouping
-        if len(given) > inv.MAX_HYPOTHESES:
-            raise ValueError(f"at most {inv.MAX_HYPOTHESES} hypotheses (each is one factor; the rest of the "
-                             "changes form one more).")
-        out = []
-        for h in given:
-            elements = h.get("elements") or []
-            if isinstance(elements, str):
-                elements = [elements]
-            elements = [str(e).strip() for e in elements if str(e).strip()]
-            if not elements:
-                raise ValueError(f"hypothesis {h.get('name')!r} names no element.")
-            out.append({"name": str(h.get("name") or ", ".join(elements)).strip(), "elements": elements})
-        return out
-
-    @field_validator("element", "element_type", "reference_timestamp", "reference_data_source",
-                     "reference_network", "reference_mode", "outage", "reference_outage", "start_timestamp",
-                     "end_timestamp", "reference_start_timestamp", "reference_end_timestamp")
-    @classmethod
-    def _blank_is_not_given(cls, value):
-        # A model filling every optional field sends "" for the ones it means to leave out.
-        return value.strip() if isinstance(value, str) and value.strip() else None
-
-    @field_validator("classical", mode="before")
-    @classmethod
-    def _known_views(cls, value):
-        if isinstance(value, str):
-            value = [value]
-        views = [str(v).strip().lower() for v in value or [] if str(v).strip()]
-        unknown = [v for v in views if v not in inv.CLASSICAL]
-        if unknown:
-            raise ValueError(f"classical views are {list(inv.CLASSICAL)}, not {unknown}.")
-        return views or None
-
-    @field_validator("reference_mode")
-    @classmethod
-    def _known_mode(cls, value):
-        if value is not None and value not in _REFERENCE_MODES:
-            raise ValueError(f"reference_mode must be one of {list(_REFERENCE_MODES)}.")
-        return value
 
 
 def _outside_limits(net, limits: dict) -> list[dict]:
@@ -14692,9 +13777,8 @@ def _levers(cur_net, ts: str, etype: str, idx: int, limits: dict) -> dict:
     return out
 
 
-@app.post("/api/investigate")
-@_off_event_loop
-async def investigate(request: InvestigateRequest):
+@_read_endpoint
+def investigate(request: InvestigateRequest):
     """Why something in the grid is what it is.
 
     The value now — an element's voltage or loading, or the number of elements
@@ -15065,47 +14149,6 @@ _PREVENTION_ACTIONS = 4
 _PREVENTION_MAX_SCALE = 4.0         # an action short of enough is tried up to this many times its size
 
 
-class PreventionRequest(_NoOption, GridRequest):
-    """Request body for ``POST /api/investigate/prevention``.
-
-    element : str | None
-        The bus, line or transformer; omitted, the only one outside its limits.
-    actions : list[dict] | None
-        Candidate actions, each one of: {"unit", "setpoint_pu"} (a voltage
-        set-point), {"unit", "setpoint_change"} (p.u.), {"unit", "p_change_mw"}.
-        Omitted: the levers the attribution finds at that moment.
-    warning_margin : float | None
-        How close to the limit counts as a warning: 0.01 p.u. for a voltage, 10
-        points for a loading by default.
-    combine : bool
-        Also try all the actions together, as one more candidate.
-    outage : str | None
-        A line or transformer out throughout (the episode after an outage).
-    """
-    element: str | None = None
-    element_type: str | None = None
-    actions: list[dict] | None = None
-    warning_margin: float | None = None
-    outage: str | None = None
-    combine: bool = False
-
-    @field_validator("element", "element_type", "outage")
-    @classmethod
-    def _blank_is_not_given(cls, value):
-        return value.strip() if isinstance(value, str) and value.strip() else None
-
-    @field_validator("actions")
-    @classmethod
-    def _valid_actions(cls, value):
-        given = [a for a in value or [] if isinstance(a, dict) and str(a.get("unit") or "").strip()]
-        if len(given) > _PREVENTION_ACTIONS:
-            raise ValueError(f"at most {_PREVENTION_ACTIONS} actions.")
-        for a in given:
-            kinds = [k for k in ("setpoint_pu", "setpoint_change", "p_change_mw") if a.get(k) not in (None, "", 0)]
-            if len(kinds) != 1:
-                raise ValueError(f"action on {a.get('unit')!r}: give exactly one of setpoint_pu, setpoint_change, "
-                                 "p_change_mw.")
-        return given or None
 
 
 def _unit_at(net, name: str) -> tuple[str, int]:
@@ -15193,9 +14236,8 @@ def _check_action(moments: list[str], request, outage, target, etype, limits, ac
             "values": values, **({"reason": problem} if problem else {})}
 
 
-@app.post("/api/investigate/prevention")
-@_off_event_loop
-async def investigate_prevention(request: PreventionRequest):
+@_read_endpoint
+def investigate_prevention(request: PreventionRequest):
     """Could an episode outside the limits have been avoided, and how early was it seen?
 
     From a moment in the episode: the episode itself (the run of moments
@@ -15405,47 +14447,9 @@ def _prevention(request, ts: str, etype: str, idx: int, name: str, probe, outage
 # Looking ahead: what the forecast says is coming, and what would prevent it
 # ---------------------------------------------------------------------------
 
-_LOOK_AHEAD_MAX_HOURS = 72
-_LOOK_AHEAD_EPISODES = 5
 _LOOK_AHEAD_GAP_H = 1.0     # back inside the limits for at most this long: still one episode
 
 
-class LookAheadRequest(_NoOption, GridRequest):
-    """Request body for ``POST /api/investigate/look_ahead``.
-
-    data_source : str
-        "forecasts" by default: what is expected, not what happened.
-    start_timestamp / hours : str | None, float
-        The horizon: from this moment (default: the simulation clock if the
-        forecast covers it, else the first forecast moment), this many hours
-        (24 by default, 72 at most).
-    elements : list[str] | None
-        Only these buses, lines or transformers.
-    uncertainty_pct : float
-        Each action found is checked again with demand this much above the
-        forecast, and renewable output this much below it (5 % by default):
-        does it still hold?
-    max_episodes : int
-        The most severe episodes worked out in full (5 by default).
-    """
-    data_source: str = "forecasts"
-    start_timestamp: str | None = None
-    hours: float = 24.0
-    elements: list[str] | None = None
-    uncertainty_pct: float = 5.0
-    max_episodes: int = _LOOK_AHEAD_EPISODES
-
-    @field_validator("hours")
-    @classmethod
-    def _horizon(cls, value):
-        if not 0 < value <= _LOOK_AHEAD_MAX_HOURS:
-            raise ValueError(f"hours must be between 0 and {_LOOK_AHEAD_MAX_HOURS}.")
-        return value
-
-    @field_validator("start_timestamp")
-    @classmethod
-    def _blank_start(cls, value):
-        return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _holds_under(case: str, label: str, harder, ts: str, etype: str, idx: int, name: str, limits: dict,
@@ -15481,9 +14485,8 @@ def _scaled_action(action: dict, share: float) -> dict:
     return out
 
 
-@app.post("/api/investigate/look_ahead")
-@_off_event_loop
-async def look_ahead(request: LookAheadRequest):
+@_read_endpoint
+def look_ahead(request: LookAheadRequest):
     """What is coming, and what would prevent it.
 
     Over the horizon of the forecast: every moment solved, the episodes outside
@@ -15786,52 +14789,8 @@ def _investigate_window(request: InvestigateRequest, started: float) -> dict:
 # names it in `network`; the base itself is never modified.
 # ---------------------------------------------------------------------------
 
-class ProposalEditRequest(BaseModel):
-    """Create a proposal or append edits to it.
-
-    proposal : str
-        Its id — letters, digits, `_` and `-`, e.g. "dc_bus9". Created when
-        it does not exist yet.
-    edits : list[dict]
-        Edits in order, each with an `op` (see `sandbox.OPS`).
-    replace : bool
-        True replaces the proposal's edits instead of appending to them.
-    """
-    proposal: str
-    edits: list[dict] = []
-    replace: bool = False
 
 
-class CompareNetworksRequest(_NoOption, GridRequest):
-    """Run one study on the base and on a proposal at the same operating point.
-
-    proposal : str
-        The proposal compared with the base.
-    study : str
-        "rsa" (security assessment), "n1" (all single outages), "opf" (the
-        deterministic flexibility OPF: can a corrective dispatch restore
-        security, and what does it take) or "scan" (the security assessment
-        at every tick of a window, on both networks).
-    start_timestamp / end_timestamp : str | None
-        scan: the window (prefix match); the whole dataset by default.
-    step_size : int | None
-        scan: every Nth tick. By default every tick, thinned only when the
-        window holds more than `_SCAN_MAX_TICKS`, and the result says so.
-    against : str | None
-        Compare with this proposal instead of the base ("is B better than A?").
-        In the result, "base" is then that proposal; `compared_with` says so.
-    proposals : list[str] | None
-        Several proposals, each compared with the base (or `against`) in the
-        same study at the same operating point, plus a ranking table. Takes
-        the place of `proposal`.
-    """
-    proposal: str = ""
-    study: str = "rsa"
-    against: str | None = None
-    proposals: list[str] | None = None
-    start_timestamp: str | None = None
-    end_timestamp: str | None = None
-    step_size: int | None = None
 
 
 # A comparison over time runs the full assessment twice per tick (~20 ms each
@@ -15865,15 +14824,14 @@ def _check_profiles_now(net, name: str) -> list[str]:
     return checked
 
 
-@app.get("/api/proposals")
-async def list_proposals():
+@_read_endpoint
+def list_proposals():
     """Every proposal, oldest first."""
     return {"proposals": [_proposal_view(n) for n in list(_proposals())]}
 
 
-@app.post("/api/proposals/edit")
-@_off_event_loop
-async def edit_proposal(request: ProposalEditRequest):
+@_write_endpoint
+def edit_proposal(request: ProposalEditRequest):
     """Create a proposal or add edits to it; nothing is stored unless the
     whole edit list applies to the base and every profile can be followed."""
     name = request.proposal.strip()
@@ -15949,8 +14907,8 @@ def _assumed_defaults(net, raw_edits: list, canonical: list) -> list[dict]:
     return out
 
 
-@app.delete("/api/proposals/{name}")
-async def discard_proposal(name: str):
+@_write_endpoint
+def discard_proposal(name: str):
     """Discard a proposal. The base is unaffected."""
     if name not in _proposals():
         raise HTTPException(status_code=404, detail=f"No proposal {name!r}.")
@@ -15960,9 +14918,8 @@ async def discard_proposal(name: str):
     return {"status": "discarded", "id": name, "remaining": list(_proposals())}
 
 
-@app.delete("/api/proposals/{name}/edits/{position}")
-@_off_event_loop
-async def remove_proposal_edit(name: str, position: int):
+@_write_endpoint
+def remove_proposal_edit(name: str, position: int):
     """Remove one edit (1-based). The rest must still apply; the last edit's
     removal discards the proposal."""
     if name not in _proposals():
@@ -15972,8 +14929,8 @@ async def remove_proposal_edit(name: str, position: int):
         raise HTTPException(status_code=400, detail=f"{name!r} has edits 1–{len(edits)}.")
     del edits[position - 1]
     if not edits:
-        return await discard_proposal(name)
-    return await edit_proposal(ProposalEditRequest(proposal=name, edits=edits, replace=True))
+        return discard_proposal(name)
+    return edit_proposal(ProposalEditRequest(proposal=name, edits=edits, replace=True))
 
 
 def _rsa_digest(r: dict) -> dict:
@@ -16011,14 +14968,14 @@ def _largest_changes(base_rows, prop_rows, key, value, n=5):
             for k, vb, vp, d in deltas[:n] if abs(d) > 1e-6]
 
 
-async def _compare_one_network(request: CompareNetworksRequest, study: str, name: str,
+def _compare_one_network(request: CompareNetworksRequest, study: str, name: str,
                                *, base_cache: dict | None = None) -> dict:
     """Compare one proposal `name` against `_reference(request)`, reusing
     `base_cache` when comparing several proposals so the reference study runs once."""
     if study == "scan":
         return _compare_over_time(request, name, base_cache=base_cache)
     if study == "opf":
-        return await _compare_opf(request, name, base_cache=base_cache)
+        return _compare_opf(request, name, base_cache=base_cache)
     ts = _resolve_tick(request.data_source, request.timestamp)
     runner = run_security_assessment if study == "rsa" else simulate_all_contingencies
 
@@ -16032,7 +14989,7 @@ async def _compare_one_network(request: CompareNetworksRequest, study: str, name
                                                         "proposals", "timestamp", "data_source"}),
                           network=network, timestamp=ts, data_source=request.data_source)
         _tick_report.first = None
-        results[label] = await runner(req)
+        results[label] = runner(req)
         results[label + "_added"] = getattr(_tick_report, "first", None)
         if label == "base" and base_cache is not None:
             base_cache["base"] = results["base"]
@@ -16086,9 +15043,8 @@ async def _compare_one_network(request: CompareNetworksRequest, study: str, name
     return out
 
 
-@app.post("/api/proposals/compare")
-@_off_event_loop
-async def compare_networks(request: CompareNetworksRequest):
+@_read_endpoint
+def compare_networks(request: CompareNetworksRequest):
     """The same study on the base and on a proposal, at the same operating
     point (one timestamp, one dataset, the same limits and stress factors),
     and the difference. Two separate calls could land on two different ticks;
@@ -16100,7 +15056,7 @@ async def compare_networks(request: CompareNetworksRequest):
     if ref != BASE_NETWORK and ref not in _proposals():
         raise HTTPException(status_code=400, detail=f"against: no proposal {ref!r}. Existing: {sorted(_proposals())}.")
     if request.proposals:
-        return await _compare_several(request, study)
+        return _compare_several(request, study)
     name = (request.proposal or "").strip()
     if name in ("", BASE_NETWORK):
         raise HTTPException(status_code=400, detail="Name a proposal to compare with the base.")
@@ -16108,7 +15064,7 @@ async def compare_networks(request: CompareNetworksRequest):
         raise HTTPException(status_code=400, detail=f"No proposal {name!r}. Existing: {sorted(_proposals())}.")
     if name == ref:
         raise HTTPException(status_code=400, detail=f"{name!r} cannot be compared with itself.")
-    return await _compare_one_network(request, study, name)
+    return _compare_one_network(request, study, name)
 
 
 def _reference(request: CompareNetworksRequest) -> str:
@@ -16126,7 +15082,7 @@ _RANK_FIELDS = {
 }
 
 
-async def _compare_several(request: CompareNetworksRequest, study: str) -> dict:
+def _compare_several(request: CompareNetworksRequest, study: str) -> dict:
     """Each proposal against the same reference, one study, one operating
     point; the full comparison of each plus a table to rank them by."""
     names = list(dict.fromkeys(n.strip() for n in request.proposals if n and n.strip()))
@@ -16146,7 +15102,7 @@ async def _compare_several(request: CompareNetworksRequest, study: str) -> dict:
     comparisons = []
     for n in names:
         comparisons.append(
-            await _compare_one_network(
+            _compare_one_network(
                 request.model_copy(update={"proposal": n, "proposals": None}),
                 study, n, base_cache=base_cache,
             )
@@ -16341,7 +15297,7 @@ def _opf_digest(r: dict) -> dict:
     return out
 
 
-async def _compare_opf(request: CompareNetworksRequest, name: str, *, base_cache: dict | None = None) -> dict:
+def _compare_opf(request: CompareNetworksRequest, name: str, *, base_cache: dict | None = None) -> dict:
     """The deterministic flexibility OPF on the base and on a proposal at one
     operating point: whether a corrective dispatch exists on each, what it
     takes, and how each unit's dispatch differs."""
@@ -16359,9 +15315,10 @@ async def _compare_opf(request: CompareNetworksRequest, name: str, *, base_cache
             req = FlexibilityRequest(
                 timestamp=ts, data_source=request.data_source, network=network,
                 load_scaling_factor=request.load_scaling_factor,
-                opf_vm_upper=request.vm_upper_pu, opf_vm_lower=request.vm_lower_pu)
+                opf_vm_upper=request.vm_upper_pu, opf_vm_lower=request.vm_lower_pu,
+                remember=False)
             _tick_report.first = None
-            results[label] = await optimise_flexibility(req)
+            results[label] = optimise_flexibility(req)
             results[label + "_added"] = getattr(_tick_report, "first", None)
             if label == "base" and base_cache is not None:
                 base_cache["opf_base"] = results["base"]
@@ -16404,3 +15361,7 @@ async def _compare_opf(request: CompareNetworksRequest, name: str, *, base_cache
     if results["proposal_added"]:
         out["network"]["added_elements_at_tick"] = results["proposal_added"]
     return out
+
+
+# Register all 9 domain FastAPI APIRouters (`backend/routers/`).
+_register_routers(app)

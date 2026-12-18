@@ -323,11 +323,21 @@ def check_answer(answer: str, record: dict) -> list[Issue]:
 
 
 def as_conflicts(answer: str, record: dict) -> list:
-    """The issues as characterisation conflicts (path `investigation`), so the
-    answer review, the audit panel and the advisor show them with the others."""
-    from .characterisation import Conflict
-    return [Conflict(0.0, None, i.text, "investigation", i.kind, i.note, study=True)
-            for i in check_answer(answer, record)]
+    """The issues as typed `InvestigationFinding` records (path `investigation`),
+    compatible with the answer review, the audit panel and the advisor."""
+    from .turn_analysis import InvestigationFinding
+    return [
+        InvestigationFinding(
+            category="investigation",
+            code=i.kind,
+            severity="warning",
+            context=i.text,
+            detail=i.note,
+            path="investigation",
+            study=True,
+        )
+        for i in check_answer(answer, record)
+    ]
 
 
 # ---------------------------------------------------------------------------

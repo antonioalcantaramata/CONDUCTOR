@@ -564,11 +564,19 @@ def _sentences_for_study(text: str) -> list[str]:
     return [p for p in parts if p.strip()]
 
 
-def check_answer(answer: str, record: dict) -> list[Conflict]:
+def check_answer(answer: str, record: dict, *, ctx: Any = None) -> list[Conflict]:
     """Figures the answer characterises against their own records."""
     from .provenance import _strip_noise, _tolerance, extract_claims  # local: avoids an import cycle
 
-    qualified = qualified_numbers(record)
+    if ctx is not None:
+        qualified = ctx.qualified_numbers
+        favourable = ctx.favourable_numbers
+    else:
+        qualified = qualified_numbers(record)
+        favourable = {}
+        for entry in record.get("tool_results") or []:
+            if isinstance(entry, dict):
+                _favourable_numbers(entry.get("result"), favourable)
     if not qualified:
         return []
 
@@ -576,15 +584,14 @@ def check_answer(answer: str, record: dict) -> list[Conflict]:
     # dates removed), so the sentence must be cut from that same text. Cutting
     # it from the raw answer shifted the window by every `**` and timestamp
     # before the figure: a false conflict and a missed one were both reproduced.
-    text = _strip_noise(answer or "")
-    # A value the same results also hold under the favourable flag is ambiguous: the envelope's +16.57 Mvar is
-    # feasible at the unit's present output and infeasible at a higher one, and the answer quoted the first.
-    favourable: dict[str, set] = {}
-    for entry in record.get("tool_results") or []:
-        if isinstance(entry, dict):
-            _favourable_numbers(entry.get("result"), favourable)
+    if ctx is not None and ctx.answer == (answer or ""):
+        text = ctx.cleaned_text
+        claims = ctx.claims
+    else:
+        text = _strip_noise(answer or "")
+        claims = extract_claims(text)
     conflicts: list[Conflict] = []
-    for claim in extract_claims(text):
+    for claim in claims:
         # 2. The "from" figure of a change ("minimum voltage rose from 0.939 to 0.955 p.u.") describes the state
         # before it, whatever the sentence says of the state after.
         before_change = bool(re.search(r"\bfrom\s*$", text[max(0, claim.position - 8):claim.position])) and bool(

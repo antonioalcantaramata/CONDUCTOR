@@ -51,6 +51,7 @@ from .provenance import (
     is_clarifying_question,
     check_turn as _check_provenance,
 )
+from .turn_analysis import TurnAnalysisContext
 
 # What each check cannot see. Quoted from the modules' own stated scope, and
 # shown to the operator rather than left in the source, because a count without
@@ -272,8 +273,8 @@ _FIGURE_DETAIL = {
 }
 
 
-def _figures(record: dict) -> tuple[FigureTrace, ...]:
-    report = _check_provenance(record)
+def _figures(record: dict, *, ctx: TurnAnalysisContext | None = None) -> tuple[FigureTrace, ...]:
+    report = _check_provenance(record, ctx=ctx)
     return tuple(
         FigureTrace(
             value=v.claim.value,
@@ -288,7 +289,8 @@ def _figures(record: dict) -> tuple[FigureTrace, ...]:
 
 
 def _concerns(record: dict, steps: tuple[ToolStep, ...],
-              figures: tuple[FigureTrace, ...]) -> tuple[str, ...]:
+              figures: tuple[FigureTrace, ...],
+              *, ctx: TurnAnalysisContext | None = None) -> tuple[str, ...]:
     """Everything the operator should look at before acting.
 
     Deliberately one flat list rather than one section per check. The operator
@@ -307,7 +309,7 @@ def _concerns(record: dict, steps: tuple[ToolStep, ...],
             out.append(f"{shown} is real but belongs to a different element than the "
                        "sentence using it.")
 
-    for conflict in _check_characterisation(answer, record):
+    for conflict in _check_characterisation(answer, record, ctx=ctx):
         out.append(conflict.render())
 
     # A verdict contradiction needs no figure to anchor it — "everything looks
@@ -316,7 +318,7 @@ def _concerns(record: dict, steps: tuple[ToolStep, ...],
     for conflict in _check_study_claims(answer, record):
         out.append(f"The answer reads as reassuring, but {conflict.detail} "
                    f"({conflict.path}).")
-    for claim in _check_evidence(answer, record):
+    for claim in _check_evidence(answer, record, ctx=ctx):
         out.append(f"“{claim.text[:160]}” {claim.note}.")
     for issue in _check_investigation(answer, record):
         out.append(f"“{issue.text[:160]}” {issue.note}.")
@@ -372,16 +374,17 @@ def _limits(figures: tuple[FigureTrace, ...], concerns: tuple[str, ...]) -> tupl
     return tuple(out)
 
 
-def build(record: dict) -> Trace:
+def build(record: dict, *, ctx: TurnAnalysisContext | None = None) -> Trace:
     """Assemble the audit trace for one turn record.
 
     `record` is the session-log shape the loop writes: `user`, `assistant`,
     `tool_calls`, `tool_results`, `grid`. The same input the offline graders
     read, so the panel and the evaluation cannot disagree about a turn.
     """
+    ctx = ctx or TurnAnalysisContext.build(record)
     steps = _steps(record)
-    figures = _figures(record)
-    concerns = _concerns(record, steps, figures)
+    figures = _figures(record, ctx=ctx)
+    concerns = _concerns(record, steps, figures, ctx=ctx)
     return Trace(
         steps=steps,
         figures=figures,
